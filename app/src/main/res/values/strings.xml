@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">倾斜角度提醒</string>
+    <string name="app_subtitle">45° 玩耍每 3 秒震动 · 90° 竖直与 180° 躺平不震动</string>
+    <string name="btn_start_monitor">开启后台倾斜监测</string>
+    <string name="btn_stop_monitor">停止倾斜监测</string>
+</resources>

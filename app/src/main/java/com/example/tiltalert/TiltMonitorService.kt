@@ -40,6 +40,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.Calendar
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -58,6 +59,8 @@ data class TiltUiState(
     val vibrationCount: Int = 0,
     val backgroundVibrationCount: Int = 0,
     val lastSensorUpdateMs: Long = 0L,
+    val skippedBedtimeNightKey: Long = 0L,
+    val bedtimeSnoozeCountTonight: Int = 0,
     val config: TiltConfig = TiltConfig()
 )
 
@@ -73,6 +76,13 @@ object TiltMonitorRepository {
     private const val KEY_ONLY_SCREEN_UNLOCKED = "only_when_screen_unlocked"
     private const val KEY_BG_NOTIF_VIBRATE = "use_bg_notif_vibrate"
     private const val KEY_FLOATING_OVERLAY = "enable_floating_overlay"
+
+    private const val KEY_BEDTIME_ENABLED = "bedtime_enabled"
+    private const val KEY_BEDTIME_START_MIN = "bedtime_start_minute"
+    private const val KEY_BEDTIME_END_MIN = "bedtime_end_minute"
+    private const val KEY_BEDTIME_SNOOZE_MIN = "bedtime_snooze_minutes"
+    private const val KEY_BEDTIME_VIBRATE = "bedtime_vibrate_enabled"
+    private const val KEY_BEDTIME_SKIPPED_NIGHT = "bedtime_skipped_night_key"
 
     private val _config = MutableStateFlow(TiltConfig())
     val config: StateFlow<TiltConfig> = _config.asStateFlow()
@@ -111,7 +121,12 @@ object TiltMonitorRepository {
             enableFloatingOverlay = prefs.getBoolean(
                 KEY_FLOATING_OVERLAY,
                 defaults.enableFloatingOverlay
-            ) && Settings.canDrawOverlays(context.applicationContext)
+            ) && Settings.canDrawOverlays(context.applicationContext),
+            bedtimeEnabled = prefs.getBoolean(KEY_BEDTIME_ENABLED, defaults.bedtimeEnabled),
+            bedtimeStartMinute = prefs.getInt(KEY_BEDTIME_START_MIN, defaults.bedtimeStartMinute).coerceIn(0, 1439),
+            bedtimeEndMinute = prefs.getInt(KEY_BEDTIME_END_MIN, defaults.bedtimeEndMinute).coerceIn(0, 1439),
+            bedtimeSnoozeMinutes = prefs.getInt(KEY_BEDTIME_SNOOZE_MIN, defaults.bedtimeSnoozeMinutes).coerceIn(1, 30),
+            bedtimeVibrateEnabled = prefs.getBoolean(KEY_BEDTIME_VIBRATE, defaults.bedtimeVibrateEnabled)
         ).let { cfg ->
             if (cfg.alertMaxAngle - cfg.alertMinAngle < 4f) {
                 cfg.copy(alertMinAngle = defaults.alertMinAngle, alertMaxAngle = defaults.alertMaxAngle)
@@ -119,9 +134,13 @@ object TiltMonitorRepository {
                 cfg
             }
         }
+        val skippedNight = prefs.getLong(KEY_BEDTIME_SKIPPED_NIGHT, 0L)
         configLoaded = true
         _config.value = loaded
-        _uiState.value = _uiState.value.copy(config = loaded)
+        _uiState.value = _uiState.value.copy(
+            config = loaded,
+            skippedBedtimeNightKey = skippedNight
+        )
     }
 
     /**
@@ -154,12 +173,36 @@ object TiltMonitorRepository {
             .putBoolean(KEY_ONLY_SCREEN_UNLOCKED, updated.onlyWhenScreenUnlocked)
             .putBoolean(KEY_BG_NOTIF_VIBRATE, updated.useBackgroundNotificationVibration)
             .putBoolean(KEY_FLOATING_OVERLAY, updated.enableFloatingOverlay)
+            .putBoolean(KEY_BEDTIME_ENABLED, updated.bedtimeEnabled)
+            .putInt(KEY_BEDTIME_START_MIN, updated.bedtimeStartMinute)
+            .putInt(KEY_BEDTIME_END_MIN, updated.bedtimeEndMinute)
+            .putInt(KEY_BEDTIME_SNOOZE_MIN, updated.bedtimeSnoozeMinutes)
+            .putBoolean(KEY_BEDTIME_VIBRATE, updated.bedtimeVibrateEnabled)
+            .apply()
+    }
+
+    fun setSkippedBedtimeNight(context: Context, nightKey: Long) {
+        _uiState.value = _uiState.value.copy(skippedBedtimeNightKey = nightKey)
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_BEDTIME_SKIPPED_NIGHT, nightKey)
             .apply()
     }
 
     fun resetConfig(context: Context) {
         val keepOverlay = _config.value.enableFloatingOverlay
-        updateConfig(context, persist = true) { TiltConfig(enableFloatingOverlay = keepOverlay) }
+        val keepBedtimeEnabled = _config.value.bedtimeEnabled
+        val keepStart = _config.value.bedtimeStartMinute
+        val keepEnd = _config.value.bedtimeEndMinute
+        updateConfig(context, persist = true) {
+            TiltConfig(
+                enableFloatingOverlay = keepOverlay,
+                bedtimeEnabled = keepBedtimeEnabled,
+                bedtimeStartMinute = keepStart,
+                bedtimeEndMinute = keepEnd
+            )
+        }
     }
 
     internal fun update(transform: (TiltUiState) -> TiltUiState) {
@@ -172,8 +215,9 @@ object TiltMonitorRepository {
  * - 传感器事件运行在独立低优先级后台线程（主线程零阻塞）；
  * - 前后台自适应双采样率 + 硬件 FIFO 批处理（前台 15Hz 丝滑，后台 5Hz + 400ms 批处理，CPU 唤醒降 6 倍）；
  * - 广播事件驱动缓存亮屏/解锁状态（消除每秒 ~50 次跨进程 Binder IPC）；
- * - 后台震动间隔零轮询单次休眠（协程唤醒降 30 倍），切回前台或改配置时瞬间唤醒；
- * - 锁屏/息屏自动注销传感器、隐藏悬浮窗、取消全部协程，接近零耗电。
+ * - 后台震动间隔零轮询单次休眠，切回前台或改配置时瞬间唤醒；
+ * - 睡前超时温柔劝退：零轮询精准单次休眠至入睡时间，亮屏超时触发舒缓双脉冲震动 + 深色护眼悬浮反思卡片（无悬浮窗权限自动降级为系统通知）；
+ * - 锁屏/息屏自动注销传感器、隐藏悬浮窗、取消全部协程（含睡前定时器），接近零耗电。
  */
 class TiltMonitorService : Service(), SensorEventListener {
 
@@ -181,6 +225,7 @@ class TiltMonitorService : Service(), SensorEventListener {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val countdownWakeSignal = Channel<Unit>(Channel.CONFLATED)
+    private val bedtimeWakeSignal = Channel<Unit>(Channel.CONFLATED)
 
     private lateinit var sensorThread: HandlerThread
     private lateinit var sensorHandler: Handler
@@ -191,6 +236,7 @@ class TiltMonitorService : Service(), SensorEventListener {
     private lateinit var keyguardManager: KeyguardManager
     private lateinit var vibrator: Vibrator
     private lateinit var overlayController: FloatingOverlayController
+    private lateinit var bedtimeOverlayController: BedtimeOverlayController
 
     @Volatile
     private var currentConfig: TiltConfig = TiltConfig()
@@ -216,8 +262,15 @@ class TiltMonitorService : Service(), SensorEventListener {
     private var registeredForegroundMode: Boolean = false
     private var isPausedByLock: Boolean = false
     private var vibrationJob: Job? = null
+    private var bedtimeJob: Job? = null
     private var lastNotifiedState: PostureState? = null
     private var lastNotifiedPaused: Boolean = false
+
+    // 睡前守护运行期状态（仅主线程读写）
+    private var activeBedtimeNightKey: Long = 0L
+    private var snoozeCountTonight: Int = 0
+    private var bedtimeSnoozeUntilElapsedMs: Long = 0L
+    private var bedtimePromptActive: Boolean = false
 
     // 仅在传感器线程读写
     private var lastPostedState: PostureState? = null
@@ -262,6 +315,7 @@ class TiltMonitorService : Service(), SensorEventListener {
         keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         vibrator = VibrationHelper.resolveVibrator(this)
         overlayController = FloatingOverlayController(this)
+        bedtimeOverlayController = BedtimeOverlayController(this)
         isScreenUnlockedCached = isScreenActiveAndUnlockedLive()
 
         createNotificationChannels()
@@ -270,9 +324,17 @@ class TiltMonitorService : Service(), SensorEventListener {
         // 实时监听参数变更
         serviceScope.launch {
             TiltMonitorRepository.config.collect { newConfig ->
+                val bedtimeChanged = newConfig.bedtimeEnabled != currentConfig.bedtimeEnabled ||
+                    newConfig.bedtimeStartMinute != currentConfig.bedtimeStartMinute ||
+                    newConfig.bedtimeEndMinute != currentConfig.bedtimeEndMinute ||
+                    newConfig.bedtimeSnoozeMinutes != currentConfig.bedtimeSnoozeMinutes
                 currentConfig = newConfig
                 detector.updateConfig(newConfig)
                 countdownWakeSignal.trySend(Unit)
+                if (bedtimeChanged) {
+                    bedtimeSnoozeUntilElapsedMs = 0L
+                    syncBedtimeScheduler()
+                }
                 evaluateScreenLockPolicy()
                 syncOverlayVisibility()
                 refreshNotification(force = true)
@@ -294,9 +356,33 @@ class TiltMonitorService : Service(), SensorEventListener {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopMonitoringAndSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopMonitoringAndSelf()
+                return START_NOT_STICKY
+            }
+
+            ACTION_BEDTIME_SLEEP -> {
+                handleBedtimeSleepNow()
+                return START_STICKY
+            }
+
+            ACTION_BEDTIME_SNOOZE -> {
+                handleBedtimeSnooze()
+                return START_STICKY
+            }
+
+            ACTION_BEDTIME_SKIP -> {
+                handleBedtimeSkipTonight()
+                return START_STICKY
+            }
+
+            ACTION_BEDTIME_RESUME_TONIGHT -> {
+                TiltMonitorRepository.setSkippedBedtimeNight(this, 0L)
+                bedtimeSnoozeUntilElapsedMs = 0L
+                syncBedtimeScheduler()
+                return START_STICKY
+            }
         }
 
         startForegroundSafely(buildNotification(PostureState.NEUTRAL, currentConfig, paused = false))
@@ -308,9 +394,11 @@ class TiltMonitorService : Service(), SensorEventListener {
         unregisterScreenStateReceiverSafely()
         unregisterSensorListener()
         stopVibrationLoop(VibrationStatus.OFF)
+        stopBedtimeScheduler()
         overlayController.hide()
         overlayVisibleFlag = false
         notificationManager.cancel(PULSE_NOTIFICATION_ID)
+        notificationManager.cancel(BEDTIME_NOTIFICATION_ID)
         mainHandler.removeCallbacksAndMessages(null)
         serviceScope.cancel()
         sensorThread.quitSafely()
@@ -388,6 +476,7 @@ class TiltMonitorService : Service(), SensorEventListener {
             isPausedByLock = true
             unregisterSensorListener()
             stopVibrationLoop(VibrationStatus.PAUSED_LOCKED)
+            stopBedtimeScheduler()
             overlayController.hide()
             overlayVisibleFlag = false
             TiltMonitorRepository.update {
@@ -414,9 +503,201 @@ class TiltMonitorService : Service(), SensorEventListener {
                 }
             }
             syncOverlayVisibility()
+            syncBedtimeScheduler()
             refreshNotification(force = false)
         }
     }
+
+    // ==================== 睡前超时提醒（零轮询单次休眠） ====================
+
+    private fun syncBedtimeScheduler() {
+        val cfg = currentConfig
+        if (!cfg.bedtimeEnabled || isPausedByLock || !isScreenUnlockedCached) {
+            stopBedtimeScheduler()
+            return
+        }
+
+        if (bedtimeJob?.isActive == true) {
+            bedtimeWakeSignal.trySend(Unit)
+            return
+        }
+
+        bedtimeJob = serviceScope.launch {
+            while (isActive) {
+                val configSnapshot = currentConfig
+                if (!configSnapshot.bedtimeEnabled || isPausedByLock || !isScreenUnlockedCached) {
+                    break
+                }
+
+                val now = Calendar.getInstance()
+                val startMin = configSnapshot.bedtimeStartMinute
+                val endMin = configSnapshot.bedtimeEndMinute
+                val nowMin = now.get(Calendar.HOUR_OF_DAY) * 60 + now.get(Calendar.MINUTE)
+                val nightKey = BedtimeSchedule.currentNightKey(now, startMin, endMin)
+
+                if (nightKey != activeBedtimeNightKey) {
+                    activeBedtimeNightKey = nightKey
+                    snoozeCountTonight = 0
+                    TiltMonitorRepository.update { it.copy(bedtimeSnoozeCountTonight = 0) }
+                }
+
+                // 1. 还没到目标入睡时间：精准单次休眠到入睡时间点，零轮询耗电
+                if (!BedtimeSchedule.isWithinWindow(nowMin, startMin, endMin)) {
+                    dismissBedtimeUi()
+                    val waitMs = BedtimeSchedule.millisUntilWindowStart(now, startMin, endMin)
+                    withTimeoutOrNull(waitMs) { bedtimeWakeSignal.receive() }
+                    continue
+                }
+
+                // 2. 今晚已点击“有急事暂停至明早”：休眠到守护窗口结束
+                if (TiltMonitorRepository.uiState.value.skippedBedtimeNightKey == nightKey) {
+                    dismissBedtimeUi()
+                    withTimeoutOrNull(15 * 60_000L) { bedtimeWakeSignal.receive() }
+                    continue
+                }
+
+                // 3. 处于“再给我 X 分钟”或“这就去睡 20 秒宽限期”内：单次休眠至到期
+                val nowElapsed = SystemClock.elapsedRealtime()
+                if (bedtimeSnoozeUntilElapsedMs > nowElapsed) {
+                    val remain = bedtimeSnoozeUntilElapsedMs - nowElapsed
+                    withTimeoutOrNull(remain) { bedtimeWakeSignal.receive() }
+                    continue
+                }
+
+                // 4. 触发前再次实时校验确实处于亮屏解锁态
+                val liveUnlocked = isScreenActiveAndUnlockedLive()
+                isScreenUnlockedCached = liveUnlocked
+                if (!liveUnlocked) {
+                    evaluateScreenLockPolicy()
+                    break
+                }
+
+                // 5. 已超时且仍在玩手机：舒缓双脉冲震动 + 深色护眼反思卡片（无权限自动降级为系统通知）
+                presentBedtimeReminder(nowMin, configSnapshot)
+
+                // 等待用户点按钮（或若通知被划掉，3 分钟后温和复查一次）
+                withTimeoutOrNull(3 * 60_000L) { bedtimeWakeSignal.receive() }
+            }
+        }
+    }
+
+    private fun presentBedtimeReminder(nowMinute: Int, cfg: TiltConfig) {
+        if (bedtimePromptActive && bedtimeOverlayController.isShowing) return
+        bedtimePromptActive = true
+
+        if (cfg.bedtimeVibrateEnabled) {
+            VibrationHelper.vibrateBedtimeGentle(vibrator)
+        }
+
+        val pastMin = BedtimeSchedule.minutesPastBedtime(nowMinute, cfg.bedtimeStartMinute, cfg.bedtimeEndMinute)
+        val nowStr = BedtimeSchedule.formatMinuteOfDay(nowMinute)
+        val headline = if (pastMin <= 0) {
+            "已经 $nowStr 了，到你设定的睡觉时间了"
+        } else {
+            "现在 $nowStr · 已超过睡觉时间 ${pastMin} 分钟"
+        }
+        val prompt = BedtimeSchedule.promptForSnoozeCount(snoozeCountTonight)
+        val cooldownSec = BedtimeSchedule.snoozeCooldownSeconds(snoozeCountTonight)
+
+        val shownOverlay = bedtimeOverlayController.show(
+            timeHeadline = headline,
+            reflectionPrompt = prompt,
+            snoozeMinutes = cfg.bedtimeSnoozeMinutes,
+            cooldownSeconds = cooldownSec,
+            isPreview = false,
+            callbacks = object : BedtimeOverlayController.Callbacks {
+                override fun onSleepNow() = handleBedtimeSleepNow()
+                override fun onSnooze() = handleBedtimeSnooze()
+                override fun onSkipTonight() = handleBedtimeSkipTonight()
+            }
+        )
+
+        if (!shownOverlay) {
+            postBedtimeFallbackNotification(headline, prompt, cfg.bedtimeSnoozeMinutes)
+        }
+    }
+
+    private fun handleBedtimeSleepNow() {
+        dismissBedtimeUi()
+        // 给 20 秒宽限时间去息屏放下手机；若 20 秒后依然亮屏在刷，会再次温柔提醒
+        bedtimeSnoozeUntilElapsedMs = SystemClock.elapsedRealtime() + 20_000L
+        bedtimeWakeSignal.trySend(Unit)
+    }
+
+    private fun handleBedtimeSnooze() {
+        dismissBedtimeUi()
+        snoozeCountTonight += 1
+        TiltMonitorRepository.update { it.copy(bedtimeSnoozeCountTonight = snoozeCountTonight) }
+        bedtimeSnoozeUntilElapsedMs =
+            SystemClock.elapsedRealtime() + currentConfig.bedtimeSnoozeMinutes * 60_000L
+        bedtimeWakeSignal.trySend(Unit)
+    }
+
+    private fun handleBedtimeSkipTonight() {
+        dismissBedtimeUi()
+        val now = Calendar.getInstance()
+        val nightKey = BedtimeSchedule.currentNightKey(
+            now,
+            currentConfig.bedtimeStartMinute,
+            currentConfig.bedtimeEndMinute
+        )
+        TiltMonitorRepository.setSkippedBedtimeNight(this, nightKey)
+        bedtimeWakeSignal.trySend(Unit)
+    }
+
+    private fun dismissBedtimeUi() {
+        bedtimePromptActive = false
+        bedtimeOverlayController.hide()
+        notificationManager.cancel(BEDTIME_NOTIFICATION_ID)
+    }
+
+    private fun stopBedtimeScheduler() {
+        bedtimeJob?.cancel()
+        bedtimeJob = null
+        dismissBedtimeUi()
+    }
+
+    private fun postBedtimeFallbackNotification(
+        headline: String,
+        prompt: String,
+        snoozeMinutes: Int
+    ) {
+        val sleepIntent = PendingIntent.getService(
+            this,
+            10,
+            Intent(this, TiltMonitorService::class.java).apply { action = ACTION_BEDTIME_SLEEP },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val snoozeIntent = PendingIntent.getService(
+            this,
+            11,
+            Intent(this, TiltMonitorService::class.java).apply { action = ACTION_BEDTIME_SNOOZE },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val skipIntent = PendingIntent.getService(
+            this,
+            12,
+            Intent(this, TiltMonitorService::class.java).apply { action = ACTION_BEDTIME_SKIP },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        val notif = NotificationCompat.Builder(this, BEDTIME_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+            .setContentTitle("🌙 $headline")
+            .setContentText(prompt)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(prompt))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            .setAutoCancel(true)
+            .addAction(0, "好，这就去睡", sleepIntent)
+            .addAction(0, "再给${snoozeMinutes}分钟", snoozeIntent)
+            .addAction(0, "今晚暂停", skipIntent)
+            .build()
+
+        notificationManager.notify(BEDTIME_NOTIFICATION_ID, notif)
+    }
+
+    // ==================== 45° 姿势传感器监测 ====================
 
     private fun registerSensorOnBackgroundThread(
         sensor: Sensor,
@@ -608,7 +889,6 @@ class TiltMonitorService : Service(), SensorEventListener {
             }
 
             while (isActive) {
-                // 震动前做一次实时系统状态核验（仅每 3 秒一次，彻底杜绝口袋误震）
                 if (currentConfig.onlyWhenScreenUnlocked) {
                     val liveUnlocked = isScreenActiveAndUnlockedLive()
                     isScreenUnlockedCached = liveUnlocked
@@ -648,11 +928,6 @@ class TiltMonitorService : Service(), SensorEventListener {
         }
     }
 
-    /**
-     * 自适应零轮询倒计时：
-     * - 前台可见：每 100ms 刷新倒计时，视觉细腻；
-     * - 后台运行：单次休眠整个间隔时间（零 100ms 轮询唤醒），若用户切回前台或拖动滑块改间隔则通过信号瞬间唤醒重算。
-     */
     private suspend fun runSmartCountdown(
         targetDurationProvider: () -> Long,
         status: VibrationStatus
@@ -700,7 +975,6 @@ class TiltMonitorService : Service(), SensorEventListener {
                     }
                 }
                 if (remaining <= 0L) break
-                // 后台单次休眠直到下一次震动，或直到前后台切换/参数变更
                 withTimeoutOrNull(remaining) { countdownWakeSignal.receive() }
             }
         }
@@ -779,6 +1053,7 @@ class TiltMonitorService : Service(), SensorEventListener {
 
     private fun stopMonitoringAndSelf() {
         stopVibrationLoop(VibrationStatus.OFF)
+        stopBedtimeScheduler()
         unregisterSensorListener()
         overlayController.hide()
         overlayVisibleFlag = false
@@ -808,8 +1083,21 @@ class TiltMonitorService : Service(), SensorEventListener {
             setShowBadge(false)
         }
 
+        val bedtimeChannel = NotificationChannel(
+            BEDTIME_CHANNEL_ID,
+            "睡前超时温柔提醒",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "超过设定的睡觉时间仍在玩手机时的横幅提醒（无悬浮窗权限时自动启用）"
+            setSound(null, null)
+            enableVibration(true)
+            vibrationPattern = longArrayOf(0L, 140L, 140L, 220L)
+            setShowBadge(false)
+        }
+
         notificationManager.createNotificationChannel(ongoingChannel)
         notificationManager.createNotificationChannel(pulseChannel)
+        notificationManager.createNotificationChannel(bedtimeChannel)
     }
 
     private fun buildNotification(
@@ -839,8 +1127,13 @@ class TiltMonitorService : Service(), SensorEventListener {
         } else {
             val intervalSec = String.format(Locale.US, "%.1f", cfg.vibrationIntervalMs / 1000f)
             val hintText = if (state.shouldVibrate) "每 ${intervalSec} 秒震动一次" else "不要震动"
+            val bedtimeSuffix = if (cfg.bedtimeEnabled) {
+                " · 睡前 ${BedtimeSchedule.formatMinuteOfDay(cfg.bedtimeStartMinute)}"
+            } else {
+                ""
+            }
             title = "倾斜监测运行中 · $hintText"
-            content = "当前姿态：${state.displayTitle}（触发区 ${cfg.alertMinAngle.toInt()}°~${cfg.alertMaxAngle.toInt()}°）"
+            content = "当前姿态：${state.displayTitle}（触发区 ${cfg.alertMinAngle.toInt()}°~${cfg.alertMaxAngle.toInt()}°$bedtimeSuffix）"
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
@@ -857,12 +1150,18 @@ class TiltMonitorService : Service(), SensorEventListener {
     companion object {
         private const val CHANNEL_ID = "tilt_monitor_channel"
         private const val PULSE_CHANNEL_ID = "tilt_vibrate_pulse_v1"
+        private const val BEDTIME_CHANNEL_ID = "bedtime_reminder_v1"
         private const val NOTIFICATION_ID = 1001
         private const val PULSE_NOTIFICATION_ID = 1002
+        private const val BEDTIME_NOTIFICATION_ID = 1003
+
         private const val ACTION_START = "com.example.tiltalert.ACTION_START"
         private const val ACTION_STOP = "com.example.tiltalert.ACTION_STOP"
+        private const val ACTION_BEDTIME_SLEEP = "com.example.tiltalert.ACTION_BEDTIME_SLEEP"
+        private const val ACTION_BEDTIME_SNOOZE = "com.example.tiltalert.ACTION_BEDTIME_SNOOZE"
+        private const val ACTION_BEDTIME_SKIP = "com.example.tiltalert.ACTION_BEDTIME_SKIP"
+        private const val ACTION_BEDTIME_RESUME_TONIGHT = "com.example.tiltalert.ACTION_BEDTIME_RESUME_TONIGHT"
 
-        // 前台 15Hz 零延迟，后台 5Hz + 400ms Sensor Hub FIFO 批处理
         private const val SAMPLING_FOREGROUND_US = 66_000
         private const val SAMPLING_BACKGROUND_US = 200_000
         private const val BATCH_LATENCY_BACKGROUND_US = 400_000
@@ -877,6 +1176,17 @@ class TiltMonitorService : Service(), SensorEventListener {
 
         fun stop(context: Context) {
             context.stopService(Intent(context, TiltMonitorService::class.java))
+        }
+
+        fun resumeBedtimeTonight(context: Context) {
+            val intent = Intent(context, TiltMonitorService::class.java).apply {
+                action = ACTION_BEDTIME_RESUME_TONIGHT
+            }
+            if (TiltMonitorRepository.uiState.value.isMonitoring) {
+                context.startService(intent)
+            } else {
+                TiltMonitorRepository.setSkippedBedtimeNight(context, 0L)
+            }
         }
     }
 }

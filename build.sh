@@ -11,5 +11,11 @@ fi
 
 export PATH="${JAVA_HOME:+$JAVA_HOME/bin:}${ANDROID_HOME:+$ANDROID_HOME/platform-tools:}$PATH"
 
-./gradlew testReleaseUnitTest assembleRelease --console=plain
+if [ -x "$HOME/.local/share/gradle-8.7/gradle-8.7/bin/gradle" ]; then
+  GRADLE_CMD="$HOME/.local/share/gradle-8.7/gradle-8.7/bin/gradle"
+else
+  GRADLE_CMD="./gradlew"
+fi
+
+"$GRADLE_CMD" testReleaseUnitTest assembleRelease --console=plain
 echo "R8 优化版 APK 已生成: $(pwd)/app/build/outputs/apk/release/app-release.apk"

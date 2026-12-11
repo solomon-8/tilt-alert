@@ -2,6 +2,7 @@ package com.example.tiltalert
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.TimePickerDialog
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -22,11 +23,13 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.slider.RangeSlider
 import com.google.android.material.slider.Slider
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -46,6 +49,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnToggleMonitor: MaterialButton
     private lateinit var btnTestVibrate: MaterialButton
 
+    private lateinit var switchBedtimeEnabled: MaterialSwitch
+    private lateinit var btnBedtimeStart: MaterialButton
+    private lateinit var btnBedtimeEnd: MaterialButton
+    private lateinit var tvBedtimeStatus: TextView
+    private lateinit var btnPreviewBedtime: MaterialButton
+    private lateinit var btnResumeBedtimeTonight: MaterialButton
+
     private lateinit var tvBatteryStatus: TextView
     private lateinit var btnBatteryOptimization: MaterialButton
     private lateinit var switchFloatingOverlay: MaterialSwitch
@@ -64,6 +74,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var cachedVibrator: Vibrator
     private lateinit var cachedVibratorDesc: String
     private lateinit var powerManager: PowerManager
+    private lateinit var previewOverlayController: BedtimeOverlayController
 
     private var isCurrentlyMonitoring = false
     private var isSyncingControls = false
@@ -71,6 +82,7 @@ class MainActivity : AppCompatActivity() {
 
     // 增量 Diff 缓存：仅在值真正变化时才触碰 View，彻底消除冗余重排与重绘
     private var lastRenderedConfig: TiltConfig? = null
+    private var lastRenderedSkippedNight: Long = -1L
     private var lastCardColorRes: Int = 0
     private var lastAngleTenths: Int = Int.MIN_VALUE
     private var lastPostureText: String? = null
@@ -94,6 +106,7 @@ class MainActivity : AppCompatActivity() {
         powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         cachedVibrator = VibrationHelper.resolveVibrator(this)
         cachedVibratorDesc = VibrationHelper.describeVibrator(cachedVibrator)
+        previewOverlayController = BedtimeOverlayController(this)
 
         TiltMonitorRepository.ensureConfigLoaded(this)
         bindViews()
@@ -117,6 +130,15 @@ class MainActivity : AppCompatActivity() {
                 "当前设备未检测到可用震动马达"
             }
             Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        }
+
+        btnPreviewBedtime.setOnClickListener {
+            showBedtimePreview()
+        }
+
+        btnResumeBedtimeTonight.setOnClickListener {
+            TiltMonitorService.resumeBedtimeTonight(this)
+            Toast.makeText(this, "已恢复今晚的睡前提醒", Toast.LENGTH_SHORT).show()
         }
 
         btnBatteryOptimization.setOnClickListener {
@@ -154,7 +176,7 @@ class MainActivity : AppCompatActivity() {
             }
             syncControlsFromConfig(TiltMonitorRepository.config.value)
             if (granted) {
-                Toast.makeText(this, "悬浮状态小胶囊已开启", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "悬浮窗权限已授予，悬浮胶囊与护眼睡前卡片均已可用", Toast.LENGTH_SHORT).show()
             }
         } else if (TiltMonitorRepository.config.value.enableFloatingOverlay && !Settings.canDrawOverlays(this)) {
             TiltMonitorRepository.updateConfig(this, persist = true) {
@@ -162,9 +184,16 @@ class MainActivity : AppCompatActivity() {
             }
             syncControlsFromConfig(TiltMonitorRepository.config.value)
         }
+        // 刷新睡前状态提示（例如刚授完悬浮窗权限）
+        lastRenderedConfig = null
+        renderConfigLabelsIfChanged(
+            TiltMonitorRepository.config.value,
+            TiltMonitorRepository.uiState.value.skippedBedtimeNightKey
+        )
     }
 
     override fun onStop() {
+        previewOverlayController.hide()
         TiltMonitorRepository.setAppInForeground(false)
         super.onStop()
     }
@@ -182,6 +211,13 @@ class MainActivity : AppCompatActivity() {
         btnToggleMonitor = findViewById(R.id.btnToggleMonitor)
         btnTestVibrate = findViewById(R.id.btnTestVibrate)
 
+        switchBedtimeEnabled = findViewById(R.id.switchBedtimeEnabled)
+        btnBedtimeStart = findViewById(R.id.btnBedtimeStart)
+        btnBedtimeEnd = findViewById(R.id.btnBedtimeEnd)
+        tvBedtimeStatus = findViewById(R.id.tvBedtimeStatus)
+        btnPreviewBedtime = findViewById(R.id.btnPreviewBedtime)
+        btnResumeBedtimeTonight = findViewById(R.id.btnResumeBedtimeTonight)
+
         tvBatteryStatus = findViewById(R.id.tvBatteryStatus)
         btnBatteryOptimization = findViewById(R.id.btnBatteryOptimization)
         switchFloatingOverlay = findViewById(R.id.switchFloatingOverlay)
@@ -198,6 +234,48 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupControls() {
+        switchBedtimeEnabled.setOnCheckedChangeListener { _, isChecked ->
+            if (isSyncingControls) return@setOnCheckedChangeListener
+            TiltMonitorRepository.updateConfig(this, persist = true) {
+                it.copy(bedtimeEnabled = isChecked)
+            }
+            if (isChecked && !isCurrentlyMonitoring) {
+                Toast.makeText(this, "已开启睡前提醒，别忘了点击上方“开启后台倾斜监测”让守护生效", Toast.LENGTH_LONG).show()
+            }
+        }
+
+        btnBedtimeStart.setOnClickListener {
+            val cur = TiltMonitorRepository.config.value.bedtimeStartMinute
+            TimePickerDialog(
+                this,
+                { _, hour, minute ->
+                    val total = hour * 60 + minute
+                    TiltMonitorRepository.updateConfig(this, persist = true) {
+                        it.copy(bedtimeStartMinute = total)
+                    }
+                },
+                cur / 60,
+                cur % 60,
+                true
+            ).show()
+        }
+
+        btnBedtimeEnd.setOnClickListener {
+            val cur = TiltMonitorRepository.config.value.bedtimeEndMinute
+            TimePickerDialog(
+                this,
+                { _, hour, minute ->
+                    val total = hour * 60 + minute
+                    TiltMonitorRepository.updateConfig(this, persist = true) {
+                        it.copy(bedtimeEndMinute = total)
+                    }
+                },
+                cur / 60,
+                cur % 60,
+                true
+            ).show()
+        }
+
         switchFloatingOverlay.setOnCheckedChangeListener { _, isChecked ->
             if (isSyncingControls) return@setOnCheckedChangeListener
             if (isChecked && !Settings.canDrawOverlays(this)) {
@@ -284,6 +362,49 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
+    private fun showBedtimePreview() {
+        val cfg = TiltMonitorRepository.config.value
+        VibrationHelper.vibrateBedtimeGentle(cachedVibrator)
+
+        val startStr = BedtimeSchedule.formatMinuteOfDay(cfg.bedtimeStartMinute)
+        val headline = "已超过目标睡觉时间 $startStr"
+        val prompt = BedtimeSchedule.promptForSnoozeCount(0)
+
+        if (Settings.canDrawOverlays(this)) {
+            previewOverlayController.show(
+                timeHeadline = headline,
+                reflectionPrompt = prompt,
+                snoozeMinutes = cfg.bedtimeSnoozeMinutes,
+                cooldownSeconds = 3,
+                isPreview = true,
+                callbacks = object : BedtimeOverlayController.Callbacks {
+                    override fun onSleepNow() {
+                        Toast.makeText(this@MainActivity, "晚安！实际触发时会给你 20 秒时间息屏放下手机", Toast.LENGTH_SHORT).show()
+                    }
+
+                    override fun onSnooze() {
+                        Toast.makeText(this@MainActivity, "已宽限 ${cfg.bedtimeSnoozeMinutes} 分钟（演示结束）", Toast.LENGTH_SHORT).show()
+                    }
+
+                    override fun onSkipTonight() = Unit
+                }
+            )
+        } else {
+            MaterialAlertDialogBuilder(this)
+                .setTitle("🌙 $headline")
+                .setMessage("“$prompt”\n\n提示：开启下方「悬浮窗权限」后，可在小红书等任意 App 上方弹出深色护眼卡片（带 3 秒冷静倒计时）；未开启悬浮窗权限时将自动降级为系统顶部横幅通知。")
+                .setPositiveButton("好，这就去睡", null)
+                .setNeutralButton("去开悬浮窗权限") { _, _ ->
+                    val intent = Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:$packageName")
+                    )
+                    runCatching { startActivity(intent) }
+                }
+                .show()
+        }
+    }
+
     private fun syncControlsFromConfig(config: TiltConfig) {
         isSyncingControls = true
         val safeMin = config.alertMinAngle.roundToInt().toFloat().coerceIn(20f, 66f)
@@ -291,6 +412,7 @@ class MainActivity : AppCompatActivity() {
         val safeIntervalSec = ((config.vibrationIntervalMs / 500L) * 0.5f).coerceIn(1.0f, 10.0f)
         val safeDurationMs = ((config.vibrationDurationMs / 10L) * 10f).coerceIn(50f, 500f)
 
+        switchBedtimeEnabled.isChecked = config.bedtimeEnabled
         switchFloatingOverlay.isChecked = config.enableFloatingOverlay && Settings.canDrawOverlays(this)
         switchBgNotifVibrate.isChecked = config.useBackgroundNotificationVibration
         switchScreenOnly.isChecked = config.onlyWhenScreenUnlocked
@@ -298,7 +420,7 @@ class MainActivity : AppCompatActivity() {
         sliderInterval.value = safeIntervalSec
         sliderDuration.value = safeDurationMs
         isSyncingControls = false
-        renderConfigLabelsIfChanged(config)
+        renderConfigLabelsIfChanged(config, TiltMonitorRepository.uiState.value.skippedBedtimeNightKey)
     }
 
     private fun refreshBatteryOptimizationStatus() {
@@ -330,14 +452,37 @@ class MainActivity : AppCompatActivity() {
             }
     }
 
-    private fun renderConfigLabelsIfChanged(config: TiltConfig) {
-        if (config == lastRenderedConfig) return
+    private fun renderConfigLabelsIfChanged(config: TiltConfig, skippedNightKey: Long) {
+        if (config == lastRenderedConfig && skippedNightKey == lastRenderedSkippedNight) return
         lastRenderedConfig = config
+        lastRenderedSkippedNight = skippedNightKey
 
         val minDeg = config.alertMinAngle.toInt()
         val maxDeg = config.alertMaxAngle.toInt()
         val intervalSec = String.format(Locale.US, "%.1f", config.vibrationIntervalMs / 1000f)
         val durationMs = config.vibrationDurationMs
+        val startStr = BedtimeSchedule.formatMinuteOfDay(config.bedtimeStartMinute)
+        val endStr = BedtimeSchedule.formatMinuteOfDay(config.bedtimeEndMinute)
+
+        btnBedtimeStart.text = "入睡 $startStr"
+        btnBedtimeEnd.text = "结束 $endStr"
+
+        val todayNightKey = BedtimeSchedule.currentNightKey(
+            Calendar.getInstance(),
+            config.bedtimeStartMinute,
+            config.bedtimeEndMinute
+        )
+        val isSkippedTonight = skippedNightKey == todayNightKey && skippedNightKey != 0L
+        btnResumeBedtimeTonight.visibility = if (config.bedtimeEnabled && isSkippedTonight) View.VISIBLE else View.GONE
+
+        val overlayReady = Settings.canDrawOverlays(this)
+        val displayModeText = if (overlayReady) "深色护眼悬浮卡片" else "系统顶部横幅通知（开悬浮窗可升级为护眼卡片）"
+        tvBedtimeStatus.text = when {
+            !config.bedtimeEnabled -> "未开启：打开开关后，在 $startStr ~ $endStr 亮屏玩手机会触发轻震动 + 反思弹窗"
+            isSkippedTonight -> "今晚已临时暂停，明晚 $startStr 将自动恢复守护"
+            else -> "已开启（$startStr ~ $endStr）：超时亮屏触发舒缓双震动 + $displayModeText，锁屏自动休眠零耗电"
+        }
+
         val lockRule = if (config.onlyWhenScreenUnlocked) {
             "仅亮屏且解锁时生效（锁屏/放兜里自动暂停）"
         } else {
@@ -353,6 +498,9 @@ class MainActivity : AppCompatActivity() {
             append("• 竖直 / 接近 90°（≥ ${config.uprightMinAngle.toInt()}°）：显示“不要震动”并立即停止震动\n")
             append("• 完全躺平（0° 平放或 180° 反扣，倾斜 ≤ ${config.flatMaxAngle.toInt()}°）：显示“不要震动”\n")
             append("• 亮屏保护：$lockRule")
+            if (config.bedtimeEnabled) {
+                append("\n• 睡前守护：$startStr ~ $endStr 超时亮屏提醒（推迟 ${config.bedtimeSnoozeMinutes} 分钟，连续推迟触发 3 秒冷静期）")
+            }
         }
     }
 
@@ -373,7 +521,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderUi(state: TiltUiState) {
         isCurrentlyMonitoring = state.isMonitoring
-        renderConfigLabelsIfChanged(state.config)
+        renderConfigLabelsIfChanged(state.config, state.skippedBedtimeNightKey)
 
         if (lastMonitoringFlag != state.isMonitoring) {
             lastMonitoringFlag = state.isMonitoring
@@ -422,7 +570,6 @@ class MainActivity : AppCompatActivity() {
         }
         updatePostureText(postureText)
 
-        // 传感器时间戳精确到秒，仅在秒数变化时才重算格式字符串
         val sensorSec = state.lastSensorUpdateMs / 1000L
         if (sensorSec != lastSensorSecond || state.sensorSource != lastSensorSource) {
             lastSensorSecond = sensorSec

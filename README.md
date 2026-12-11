@@ -21,6 +21,13 @@
 - **跨 App 后台可靠震动 & 锁屏零功耗**
   - **仅亮屏解锁时震动（默认开启）**：息屏或锁屏放口袋时自动注销传感器、隐藏悬浮窗、取消所有定时协程且不持有 `WakeLock`，接近零耗电；解锁后自动恢复。
   - **Android 13/14+ 高可靠震动**：采用 `VibrationAttributes.USAGE_ALARM` + 后台静音通知震动通道兜底，并可选开启**可拖拽悬浮状态小胶囊**（实时显示角度且防止国产 ROM 冻结后台）。
+- **睡前超时温柔劝退（防熬夜）**
+  - 自定义「目标入睡时间」与「次日结束守护时间」（自动处理跨午夜，如 `23:30 ~ 05:00`）。
+  - 超过入睡时间仍在亮屏玩手机时，触发舒缓双脉冲震动并弹出**深色护眼悬浮反思卡片**（无悬浮窗权限时自动降级为系统顶部横幅通知）：
+    - 「好，这就去睡」：收起提醒并给 20 秒息屏缓冲；
+    - 「再给我 5 分钟」：连续推迟时自动启用 **3 秒冷静倒计时**，打破无意识刷手机惯性；
+    - 「今晚确有急事，暂停至明早」：保留克制逃生口，明晚自动恢复；
+    - 支持一键**预览睡前弹窗**，且锁屏时零定时唤醒、零耗电。
 - **极致轻量化与性能优化**
   - **安装包仅 ~1.4 MB**（单 DEX 1.40 MB，开启 R8 全量代码压缩、资源裁剪与 ART Baseline Profile）。
   - 独立低优先级后台传感器线程 + 前后台自适应双采样率（前台 15Hz 丝滑，后台 5Hz + 400ms Sensor Hub FIFO 硬件批处理）。
@@ -30,7 +37,7 @@
 
 ## 直接安装
 
-前往本仓库的 **[Releases](../../releases)** 页面下载最新的 `TiltAlert-v2.0.apk` 直接安装到 Android 8.0+（API 26+）手机即可。
+前往本仓库的 **[Releases](../../releases)** 页面下载最新的 `TiltAlert-v2.1.apk` 直接安装到 Android 8.0+（API 26+）手机即可。
 
 > 若在国产定制系统（HyperOS / ColorOS / OriginOS / HarmonyOS）切到其他 App 时后台被冻结，建议在 App 主界面一键开启 **「忽略电池优化」**，并按需打开 **「悬浮状态小胶囊」**。
 
@@ -54,12 +61,15 @@
 ```text
 app/src/main/java/com/example/tiltalert/
 ├── TiltDetector.kt              # 纯 Kotlin 角度计算、时间常数自适应滤波与迟滞状态机
-├── TiltMonitorService.kt        # 低功耗前台服务（后台传感器线程、FIFO 批处理、锁屏自动休眠）
-├── VibrationHelper.kt           # Android 8~14+ 高可靠 USAGE_ALARM 震动封装
+├── BedtimeSchedule.kt           # 纯 Kotlin 跨午夜睡前时间窗口、夜次标识与冷静期计算
+├── TiltMonitorService.kt        # 低功耗前台服务（后台传感器线程、FIFO 批处理、零轮询睡前调度）
+├── VibrationHelper.kt           # Android 8~14+ 高可靠 USAGE_ALARM 震动与舒缓双脉冲封装
 ├── FloatingOverlayController.kt # 零冗余重绘可拖拽悬浮状态胶囊
-└── MainActivity.kt              # 增量 Diff 主界面与参数微调控制
+├── BedtimeOverlayController.kt  # 深色护眼睡前反思悬浮卡片（含 3 秒冷静倒计时）
+└── MainActivity.kt              # 增量 Diff 主界面、参数微调与睡前时间设置
 app/src/test/java/com/example/tiltalert/
-└── TiltDetectorTest.kt          # 角度分类、迟滞防抖、动态配置与自适应滤波单元测试
+├── TiltDetectorTest.kt          # 角度分类、迟滞防抖、动态配置与自适应滤波单元测试
+└── BedtimeScheduleTest.kt       # 跨午夜睡前窗口、超时分钟数、夜次连续性与冷静期单元测试
 ```
 
 ## License

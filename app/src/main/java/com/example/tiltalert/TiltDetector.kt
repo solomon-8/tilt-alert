@@ -91,7 +91,17 @@ data class TiltConfig(
     /** 切到其他 App 时通过系统静音通知通道辅助震动（解决 Android 13/14+ 及国产系统后台屏蔽马达问题） */
     val useBackgroundNotificationVibration: Boolean = true,
     /** 开启悬浮状态小胶囊（既能实时显示角度/不要震动，也能显著防止国产系统冻结后台传感器） */
-    val enableFloatingOverlay: Boolean = false
+    val enableFloatingOverlay: Boolean = false,
+    /** 是否开启“超过睡觉时间提醒” */
+    val bedtimeEnabled: Boolean = false,
+    /** 目标入睡时间（从 00:00 起的分钟数，默认 23:30 = 1410） */
+    val bedtimeStartMinute: Int = 23 * 60 + 30,
+    /** 睡前守护结束时间（从 00:00 起的分钟数，默认次日 05:00 = 300） */
+    val bedtimeEndMinute: Int = 5 * 60,
+    /** 点击“再给我几分钟”后的宽限时长（分钟） */
+    val bedtimeSnoozeMinutes: Int = 5,
+    /** 睡前超时提醒是否附带舒缓双脉冲震动 */
+    val bedtimeVibrateEnabled: Boolean = true
 )
 
 data class TiltReading(

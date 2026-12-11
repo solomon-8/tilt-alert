@@ -42,7 +42,26 @@ object VibrationHelper {
             VibrationEffect.DEFAULT_AMPLITUDE
         }
         val effect = VibrationEffect.createOneShot(safeDuration, amplitude)
+        dispatch(vibrator, effect)
+        return true
+    }
 
+    /**
+     * 睡前提醒专用的舒缓双脉冲震动（轻-停-稍长），手感与 45° 姿势提醒明显区分。
+     */
+    fun vibrateBedtimeGentle(vibrator: Vibrator): Boolean {
+        if (!vibrator.hasVibrator()) return false
+        val timings = longArrayOf(0L, 140L, 140L, 220L)
+        val effect = if (vibrator.hasAmplitudeControl()) {
+            VibrationEffect.createWaveform(timings, intArrayOf(0, 150, 0, 210), -1)
+        } else {
+            VibrationEffect.createWaveform(timings, -1)
+        }
+        dispatch(vibrator, effect)
+        return true
+    }
+
+    private fun dispatch(vibrator: Vibrator, effect: VibrationEffect) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val attrs = VibrationAttributes.Builder()
                 .setUsage(VibrationAttributes.USAGE_ALARM)
@@ -57,6 +76,5 @@ object VibrationHelper {
             @Suppress("DEPRECATION")
             vibrator.vibrate(effect, audioAttrs)
         }
-        return true
     }
 }

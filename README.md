@@ -37,7 +37,7 @@
 
 ## 直接安装
 
-前往本仓库的 **[Releases](../../releases)** 页面下载最新的 `TiltAlert-v2.1.apk` 直接安装到 Android 8.0+（API 26+）手机即可。
+前往本仓库的 **[Releases](../../releases)** 页面下载最新的 `TiltAlert-v2.2.apk` 直接安装到 Android 8.0+（API 26+）手机即可。
 
 > 若在国产定制系统（HyperOS / ColorOS / OriginOS / HarmonyOS）切到其他 App 时后台被冻结，建议在 App 主界面一键开启 **「忽略电池优化」**，并按需打开 **「悬浮状态小胶囊」**。
 

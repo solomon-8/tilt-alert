@@ -166,6 +166,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        TiltMonitorRepository.requestUnlockRecheck()
         refreshBatteryOptimizationStatus()
 
         if (pendingEnableOverlayAfterPermission) {

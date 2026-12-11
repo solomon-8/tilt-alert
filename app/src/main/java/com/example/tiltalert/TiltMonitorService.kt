@@ -15,6 +15,7 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -25,6 +26,7 @@ import android.os.Process
 import android.os.SystemClock
 import android.os.Vibrator
 import android.provider.Settings
+import android.view.Display
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
@@ -34,8 +36,11 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -93,6 +98,9 @@ object TiltMonitorRepository {
     private val _appInForeground = MutableStateFlow(false)
     val appInForeground: StateFlow<Boolean> = _appInForeground.asStateFlow()
 
+    private val _unlockRecheckEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    val unlockRecheckEvents: SharedFlow<Unit> = _unlockRecheckEvents.asSharedFlow()
+
     val isAppInForeground: Boolean
         get() = _appInForeground.value
 
@@ -102,6 +110,10 @@ object TiltMonitorRepository {
         if (_appInForeground.value != inForeground) {
             _appInForeground.value = inForeground
         }
+    }
+
+    fun requestUnlockRecheck() {
+        _unlockRecheckEvents.tryEmit(Unit)
     }
 
     fun ensureConfigLoaded(context: Context) {
@@ -231,6 +243,7 @@ class TiltMonitorService : Service(), SensorEventListener {
     private lateinit var sensorHandler: Handler
 
     private lateinit var sensorManager: SensorManager
+    private lateinit var displayManager: DisplayManager
     private lateinit var notificationManager: NotificationManager
     private lateinit var powerManager: PowerManager
     private lateinit var keyguardManager: KeyguardManager
@@ -263,6 +276,7 @@ class TiltMonitorService : Service(), SensorEventListener {
     private var isPausedByLock: Boolean = false
     private var vibrationJob: Job? = null
     private var bedtimeJob: Job? = null
+    private var unlockWatchJob: Job? = null
     private var lastNotifiedState: PostureState? = null
     private var lastNotifiedPaused: Boolean = false
 
@@ -281,18 +295,49 @@ class TiltMonitorService : Service(), SensorEventListener {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
+                    stopUnlockWatchdog()
                     isScreenUnlockedCached = false
                     evaluateScreenLockPolicy()
                 }
 
                 Intent.ACTION_SCREEN_ON -> {
-                    isScreenUnlockedCached = isScreenActiveAndUnlockedLive()
-                    evaluateScreenLockPolicy()
+                    recheckScreenUnlockState(startWatchdogIfStillLocked = true)
                 }
 
                 Intent.ACTION_USER_PRESENT -> {
+                    stopUnlockWatchdog()
                     isScreenUnlockedCached = true
                     evaluateScreenLockPolicy()
+                }
+            }
+        }
+    }
+
+    /**
+     * 兼容息屏显示（AOD）直解指纹、折叠屏或部分国产 ROM 延迟/丢失 ACTION_USER_PRESENT 的情况：
+     * 监听主屏幕状态切到 Display.STATE_ON / STATE_OFF（或 DOZE）时同步刷新解锁状态。
+     */
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId != Display.DEFAULT_DISPLAY) return
+            val state = displayManager.getDisplay(Display.DEFAULT_DISPLAY)?.state ?: return
+            when (state) {
+                Display.STATE_OFF,
+                Display.STATE_DOZE,
+                Display.STATE_DOZE_SUSPEND -> {
+                    stopUnlockWatchdog()
+                    if (isScreenUnlockedCached) {
+                        isScreenUnlockedCached = false
+                        evaluateScreenLockPolicy()
+                    }
+                }
+
+                Display.STATE_ON -> {
+                    if (!isScreenUnlockedCached || isPausedByLock) {
+                        recheckScreenUnlockState(startWatchdogIfStillLocked = true)
+                    }
                 }
             }
         }
@@ -310,6 +355,7 @@ class TiltMonitorService : Service(), SensorEventListener {
         sensorHandler = Handler(sensorThread.looper)
 
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        displayManager = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
@@ -320,6 +366,7 @@ class TiltMonitorService : Service(), SensorEventListener {
 
         createNotificationChannels()
         registerScreenStateReceiver()
+        displayManager.registerDisplayListener(displayListener, mainHandler)
 
         // 实时监听参数变更
         serviceScope.launch {
@@ -341,15 +388,29 @@ class TiltMonitorService : Service(), SensorEventListener {
             }
         }
 
-        // 实时监听前后台切换：自动调整传感器采样率与硬件 FIFO 批处理，并唤醒前台倒计时显示
+        // 实时监听前后台切换：切回前台时立即复核解锁状态，防止部分 ROM 漏发解锁广播导致状态滞留
         serviceScope.launch {
             TiltMonitorRepository.appInForeground.collect { inForeground ->
                 countdownWakeSignal.trySend(Unit)
+                if (inForeground) {
+                    recheckScreenUnlockState(startWatchdogIfStillLocked = false)
+                }
                 if (isSensorRegistered && registeredForegroundMode != inForeground) {
                     reregisterSensorForMode(inForeground)
                 }
                 if (inForeground && activeSensor != null && !isPausedByLock) {
                     pushLatestSnapshotToUi()
+                }
+            }
+        }
+        // 页面每次 onResume 时触发一次解锁状态复核（兼容锁屏时不走 onStop 的定制 ROM）
+        serviceScope.launch {
+            TiltMonitorRepository.unlockRecheckEvents.collect {
+                if (activeSensor != null) {
+                    recheckScreenUnlockState(startWatchdogIfStillLocked = true)
+                    if (!isPausedByLock) {
+                        pushLatestSnapshotToUi()
+                    }
                 }
             }
         }
@@ -391,6 +452,8 @@ class TiltMonitorService : Service(), SensorEventListener {
     }
 
     override fun onDestroy() {
+        stopUnlockWatchdog()
+        runCatching { displayManager.unregisterDisplayListener(displayListener) }
         unregisterScreenStateReceiverSafely()
         unregisterSensorListener()
         stopVibrationLoop(VibrationStatus.OFF)
@@ -423,12 +486,62 @@ class TiltMonitorService : Service(), SensorEventListener {
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_USER_PRESENT)
         }
+        // 使用 RECEIVER_EXPORTED 确保各类 Android 13/14+ 定制 ROM 均能可靠投递系统解锁广播 ACTION_USER_PRESENT
         ContextCompat.registerReceiver(
             this,
             screenStateReceiver,
             filter,
-            ContextCompat.RECEIVER_NOT_EXPORTED
+            ContextCompat.RECEIVER_EXPORTED
         )
+    }
+
+    private fun recheckScreenUnlockState(startWatchdogIfStillLocked: Boolean) {
+        val liveUnlocked = isScreenActiveAndUnlockedLive()
+        isScreenUnlockedCached = liveUnlocked
+        evaluateScreenLockPolicy()
+
+        if (liveUnlocked) {
+            stopUnlockWatchdog()
+        } else if (startWatchdogIfStillLocked && currentConfig.onlyWhenScreenUnlocked && powerManager.isInteractive) {
+            startUnlockWatchdog()
+        }
+    }
+
+    /**
+     * 轻量级亮屏解锁兜底监测：
+     * 仅在“屏幕已亮起、但系统锁屏标志尚未变为 false”时短暂运行（例如息屏指纹/人脸解锁的 200~500ms 过渡期，
+     * 或部分 ROM 漏发 ACTION_USER_PRESENT 的场景）。
+     * 一旦检测到解锁完成，或屏幕再次熄灭，立即自动退出，息屏状态下零耗电。
+     */
+    private fun startUnlockWatchdog() {
+        if (unlockWatchJob?.isActive == true) return
+        unlockWatchJob = serviceScope.launch {
+            val probeDelaysMs = longArrayOf(250L, 400L, 600L, 1000L)
+            var index = 0
+            while (isActive) {
+                val waitMs = if (index < probeDelaysMs.size) probeDelaysMs[index++] else 1500L
+                delay(waitMs)
+
+                if (!powerManager.isInteractive) {
+                    // 屏幕已熄灭（例如只是来消息亮了一下屏），立即结束零耗电
+                    isScreenUnlockedCached = false
+                    evaluateScreenLockPolicy()
+                    break
+                }
+
+                if (!keyguardManager.isKeyguardLocked) {
+                    isScreenUnlockedCached = true
+                    evaluateScreenLockPolicy()
+                    break
+                }
+            }
+            unlockWatchJob = null
+        }
+    }
+
+    private fun stopUnlockWatchdog() {
+        unlockWatchJob?.cancel()
+        unlockWatchJob = null
     }
 
     private fun unregisterScreenStateReceiverSafely() {
@@ -465,6 +578,9 @@ class TiltMonitorService : Service(), SensorEventListener {
         }
 
         evaluateScreenLockPolicy()
+        if (!isScreenUnlockedCached && powerManager.isInteractive) {
+            startUnlockWatchdog()
+        }
         syncOverlayVisibility()
     }
 

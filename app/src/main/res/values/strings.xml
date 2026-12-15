@@ -1,6 +1,6 @@
 <resources>
     <string name="app_name">倾斜角度提醒</string>
-    <string name="app_subtitle">屏幕朝下自动暂停倾斜提醒，侧躺时可手动暂停</string>
+    <string name="app_subtitle">屏幕朝下自动暂停，侧躺可手动暂停</string>
     <string name="angle_label">当前相对水平面倾斜角</string>
     <string name="rest_title">躺卧模式</string>
     <string name="rest_description">仅暂停倾斜震动，保留睡前设置。</string>

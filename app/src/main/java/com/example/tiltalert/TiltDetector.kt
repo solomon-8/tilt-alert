@@ -20,6 +20,12 @@ enum class PostureState(
         shouldVibrate = true
     ),
 
+    FACE_DOWN(
+        displayTitle = "屏幕朝下 · 倾斜提醒已暂停",
+        vibrationHint = "屏幕朝下不震动",
+        shouldVibrate = false
+    ),
+
     /** 竖直 90° 或接近 90°（默认 >= 75°）：不要震动 */
     UPRIGHT(
         displayTitle = "竖直 / 接近 90°",
@@ -58,6 +64,8 @@ enum class VibrationStatus(val label: String) {
     /** 处于循环震动模式，等待下一次震动 */
     WAITING_NEXT("震动提醒已开启（等待下次震动）"),
 
+    PAUSED_REST("躺卧模式 · 倾斜提醒已暂停"),
+
     /** 手机已息屏或锁屏（放口袋中），暂停震动 */
     PAUSED_LOCKED("已息屏/锁屏（暂停震动）")
 }
@@ -92,6 +100,8 @@ data class TiltConfig(
     val useBackgroundNotificationVibration: Boolean = true,
     /** 开启悬浮状态小胶囊（既能实时显示角度/不要震动，也能显著防止国产系统冻结后台传感器） */
     val enableFloatingOverlay: Boolean = false,
+    /** 手动躺卧模式的截止时间（Unix 毫秒），0 表示未开启。与睡前推迟和今晚暂停相互独立。 */
+    val restUntilMs: Long = 0L,
     /** 是否开启“超过睡觉时间提醒” */
     val bedtimeEnabled: Boolean = false,
     /** 目标入睡时间（从 00:00 起的分钟数，默认 23:30 = 1410） */
@@ -102,7 +112,16 @@ data class TiltConfig(
     val bedtimeSnoozeMinutes: Int = 5,
     /** 睡前超时提醒是否附带舒缓双脉冲震动 */
     val bedtimeVibrateEnabled: Boolean = true
-)
+) {
+    /** 锁屏优先。解锁时重新检查截止时间，不恢复已过期的躺卧模式。 */
+    fun tiltPauseReason(screenUnlocked: Boolean, nowMs: Long): VibrationStatus? = when {
+        onlyWhenScreenUnlocked && !screenUnlocked -> VibrationStatus.PAUSED_LOCKED
+        restUntilMs > nowMs -> VibrationStatus.PAUSED_REST
+        else -> null
+    }
+
+    fun canScheduleBedtime(screenUnlocked: Boolean): Boolean = bedtimeEnabled && screenUnlocked
+}
 
 data class TiltReading(
     /** 相对水平面的倾斜角：0° = 完全平放，45° = 倾斜 45°，90° = 完全竖直（横竖屏通用） */
@@ -163,7 +182,7 @@ class TiltDetector(
      */
     fun updateInPlace(gx: Float, gy: Float, gz: Float, timestampNs: Long = 0L): Boolean {
         val normSq = gx * gx + gy * gy + gz * gz
-        if (normSq < 1e-6f) return false
+        if (!normSq.isFinite() || normSq < 1e-6f) return false
         val norm = sqrt(normSq)
 
         val cosTilt = (abs(gz) / norm).coerceIn(0f, 1f)
@@ -219,6 +238,8 @@ class TiltDetector(
         if (tiltDeg <= cfg.flatMaxAngle) {
             return PostureState.FLAT
         }
+        // 对称的 45° 和 135° 有相同的水平夹角。直接使用当前朝向，翻面时无需等待滤波收敛。
+        if (lastFaceDown) return PostureState.FACE_DOWN
 
         val inAlertZone = if (previous == PostureState.TILT_45_ALERT) {
             tiltDeg >= (cfg.alertMinAngle - cfg.hysteresisDeg) &&

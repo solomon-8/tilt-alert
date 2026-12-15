@@ -48,6 +48,52 @@ class TiltDetectorTest {
     }
 
     @Test
+    fun mirrored45Degrees_suppressesOnlyFaceDownInPortraitAndLandscape() {
+        val (x, y, z) = gravityAtTilt(45.0)
+        for ((gx, gy) in listOf(x to y, y to x, x to -y, -y to x)) {
+            val detector = TiltDetector()
+            val up = detector.update(gx, gy, z)!!
+            val down = detector.update(gx, gy, -z)!!
+            assertEquals(up.tiltFromHorizontalDeg, down.tiltFromHorizontalDeg, 0.01f)
+            assertEquals(135f, down.fullAngleDeg, 0.01f)
+            assertTrue(up.state.shouldVibrate)
+            assertEquals(PostureState.FACE_DOWN, down.state)
+            assertFalse(down.state.shouldVibrate)
+            assertTrue(detector.update(gx, gy, z)!!.state.shouldVibrate)
+        }
+    }
+
+    @Test
+    fun faceDown_cancelsDuringHysteresisAndDoesNotRearmOutsideRange() {
+        val detector = detectorNoSmoothing()
+        fun at(angle: Double, down: Boolean): PostureState {
+            val (x, y, z) = gravityAtTilt(angle, down)
+            return detector.update(x, y, z)!!.state
+        }
+        assertTrue(at(45.0, false).shouldVibrate)
+        assertTrue(at(57.0, false).shouldVibrate)
+        assertFalse(at(57.0, true).shouldVibrate)
+        assertFalse(at(57.0, false).shouldVibrate)
+        assertTrue(at(45.0, false).shouldVibrate)
+    }
+
+    @Test
+    fun faceDown_neverAlertsEvenWithCustomRangeOrSmoothing() {
+        val detector = TiltDetector()
+        val (x, y, z) = gravityAtTilt(45.0)
+        detector.update(x, y, -z)
+        detector.updateConfig(TiltConfig(alertMinAngle = 20f, alertMaxAngle = 70f))
+        assertFalse(detector.latestState.shouldVibrate)
+        for (angle in 0..90) {
+            val (gx, gy, gz) = gravityAtTilt(angle.toDouble(), faceDown = true)
+            assertFalse(detector.update(gx, gy, gz, (angle + 1L) * 200_000_000L)!!.state.shouldVibrate)
+        }
+        detector.reset()
+        assertFalse(detector.latestFaceDown)
+        assertTrue(detector.update(x, y, z)!!.state.shouldVibrate)
+    }
+
+    @Test
     fun upright90AndNear90_doesNotVibrate() {
         val detector = detectorNoSmoothing()
 

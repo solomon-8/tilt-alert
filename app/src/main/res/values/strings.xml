@@ -1,6 +1,22 @@
 <resources>
     <string name="app_name">倾斜角度提醒</string>
-    <string name="app_subtitle">45° 玩耍每 3 秒震动 · 90° 竖直与 180° 躺平不震动</string>
+    <string name="app_subtitle">屏幕朝下自动暂停倾斜提醒，侧躺时可手动暂停</string>
+    <string name="angle_label">当前相对水平面倾斜角</string>
+    <string name="rest_title">躺卧模式</string>
+    <string name="rest_description">仅暂停倾斜震动，保留睡前设置。</string>
+    <string name="rest_choose">选择时长</string>
+    <string name="rest_finish">提前结束</string>
+    <string name="rest_until">%1$s 恢复监测</string>
+    <string name="rest_cancel">取消</string>
+    <string name="rest_no_monitor">开启监测后，可在这里暂停倾斜震动。</string>
+    <string name="rest_sensor_info">躺卧模式下角度传感器已暂停\n马达：%1$s</string>
+    <string name="rest_options_title">躺卧模式 · 仅暂停倾斜提醒</string>
+    <string name="rest_active_title">躺卧模式 · 至 %1$s</string>
+    <string name="rest_half_hour">暂停 30 分钟</string>
+    <string name="rest_one_hour">暂停 1 小时</string>
+    <string name="rest_morning">暂停到%1$s %2$s</string>
+    <string name="rest_exit">立即结束躺卧模式</string>
+    <string name="overlay_description">跨应用显示角度。点按设置躺卧模式，拖动可调整位置。</string>
     <string name="btn_start_monitor">开启后台倾斜监测</string>
     <string name="btn_stop_monitor">停止倾斜监测</string>
 </resources>

@@ -1,8 +1,17 @@
 # TiltAlert（倾斜角度提醒）
 
-一款轻量、超低功耗的 Android 原生（Kotlin）护颈/姿态提醒工具：当你倾斜约 **45°** 低头玩手机时定时震动提醒；当你把手机竖直举起到接近 **90°**，或者完全躺平（**0° 平放 / 180° 反扣**）时立刻停止震动并明确提示“不要震动”。
+TiltAlert 是一款轻量的 Android 姿态与睡前提醒工具。屏幕朝上、倾斜约 **45°** 时，默认每 3 秒震动一次。竖直、平放或屏幕朝下时，倾斜震动自动暂停。侧躺时也可以手动暂停，睡前提醒按原设置执行。
 
-> A lightweight, ultra-low-power native Android (Kotlin) posture reminder app that vibrates periodically when you hold your phone around a 45° tilt angle, and stops immediately when upright (~90°), lying flat (0° / 180°), or screen-locked.
+> A lightweight Android app with separate tilt and bedtime reminders. Face-down use automatically silences tilt alerts. A timed rest mode covers other positions, including lying on your side.
+
+## 躺卧模式
+
+1. 打开应用，点「开启后台倾斜监测」。需要睡前提醒时，另行打开「睡前超时提醒」并设定时间。
+2. 仰躺时，如果屏幕朝下，应用会自动暂停倾斜震动。翻回朝上后，仍要在设定角度内稳定 1 秒才会重新震动。应用只判断手机朝向，无法确认人体姿势。
+3. 侧躺时，在首页「躺卧模式」点「选择时长」，也可以点按悬浮胶囊。可选 30 分钟、1 小时或下一次睡前守护结束时间（默认 05:00）。例如凌晨 01:00 选择整夜暂停，会在当天 05:00 恢复。按住胶囊拖动仍可调整位置。
+4. 手动躺卧模式会停止角度采样，保留已开启的睡前提醒。可在首页提前结束，或点按胶囊调整时长。使用默认亮屏设置时，锁屏会暂停两种提醒，解锁再检查是否到期。
+
+首页入口无需悬浮窗权限。躺卧模式不新增权限，不使用摄像头。
 
 ---
 
@@ -11,7 +20,7 @@
 - **横竖屏通用的精准角度检测**
   - 优先调用系统融合重力传感器 `Sensor.TYPE_GRAVITY`（陀螺仪 + 加速度计融合，抗手抖），兼容回退 `Sensor.TYPE_ACCELEROMETER`。
   - 通过 `acos(|gz| / |g|)` 计算屏幕相对水平面的夹角，竖屏刷短视频、横屏打游戏都能准确识别：
-    - **倾斜触发区（默认 `35° ~ 55°`）**：稳定超过 1 秒后按设定间隔（默认 `3.0 秒`）震动提醒，内置 `±3°` 迟滞防抖避免边界反复跳变。
+    - **倾斜触发区（默认 `35° ~ 55°`）**：结合 `gz` 的正负区分屏幕朝上和朝下。仅朝上且稳定超过 1 秒后按设定间隔（默认 `3.0 秒`）震动提醒，内置 `±3°` 迟滞防抖避免边界反复跳变。
     - **竖直 / 接近 `90°`（`≥ 75°`）**：立即停止震动并显示“不要震动”。
     - **完全躺平（`0°` 正面平放或 `180°` 反扣，`≤ 15°`）**：立即停止震动并显示“不要震动”。
 - **实时可视化与热更新微调**
@@ -37,7 +46,9 @@
 
 ## 直接安装
 
-前往本仓库的 **[Releases](../../releases)** 页面下载最新的 `TiltAlert-v2.2.apk` 直接安装到 Android 8.0+（API 26+）手机即可。
+在 Android 8.0+（API 26+）手机上下载 **[TiltAlert-v2.3.apk](https://github.com/solomon-8/tilt-alert/releases/download/v2.3/TiltAlert-v2.3.apk)**，其他版本见 [Releases](../../releases)。
+
+> v2.3 沿用 v2.0、v2.1 及初版 v2.2 的签名。GitHub Actions 后来替换的 v2.2 使用了不同签名。如果系统提示签名冲突，请先截图保存原有设置，再卸载旧版并安装 v2.3。卸载会清除本地设置。
 
 > 若在国产定制系统（HyperOS / ColorOS / OriginOS / HarmonyOS）切到其他 App 时后台被冻结，建议在 App 主界面一键开启 **「忽略电池优化」**，并按需打开 **「悬浮状态小胶囊」**。
 
@@ -54,6 +65,8 @@
 
 编译产物位于 `app/build/outputs/apk/release/app-release.apk`。也可以使用辅助脚本 `./build.sh`（支持自动探测 macOS Homebrew JDK 17 与 Android CLI Tools 路径）。
 
+本地构建使用当前机器的 Android 调试签名。不同机器上的签名通常不同。CI 会检查发布证书，签名不匹配的包仅保留为测试产物，不会替换 GitHub Release 附件。
+
 ---
 
 ## 项目结构
@@ -61,6 +74,8 @@
 ```text
 app/src/main/java/com/example/tiltalert/
 ├── TiltDetector.kt              # 纯 Kotlin 角度计算、时间常数自适应滤波与迟滞状态机
+├── RestMode.kt                  # 手动暂停时长及跨午夜恢复时刻
+├── RestModeDialog.kt            # 首页与悬浮胶囊共用的躺卧模式菜单
 ├── BedtimeSchedule.kt           # 纯 Kotlin 跨午夜睡前时间窗口、夜次标识与冷静期计算
 ├── TiltMonitorService.kt        # 低功耗前台服务（后台传感器线程、FIFO 批处理、零轮询睡前调度）
 ├── VibrationHelper.kt           # Android 8~14+ 高可靠 USAGE_ALARM 震动与舒缓双脉冲封装
@@ -69,6 +84,7 @@ app/src/main/java/com/example/tiltalert/
 └── MainActivity.kt              # 增量 Diff 主界面、参数微调与睡前时间设置
 app/src/test/java/com/example/tiltalert/
 ├── TiltDetectorTest.kt          # 角度分类、迟滞防抖、动态配置与自适应滤波单元测试
+├── RestModeTest.kt              # 计时、睡前提醒独立性、锁屏与到期恢复
 └── BedtimeScheduleTest.kt       # 跨午夜睡前窗口、超时分钟数、夜次连续性与冷静期单元测试
 ```
 

@@ -10,8 +10,11 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import kotlin.math.roundToInt
 
 /**
@@ -23,7 +26,7 @@ class FloatingOverlayController(private val context: Context) {
 
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private var pillView: TextView? = null
-    private var layoutParams: WindowManager.LayoutParams? = null
+    private var restDialog: AlertDialog? = null
     private var backgroundDrawable: GradientDrawable? = null
 
     private var lastDegInt: Int = Int.MIN_VALUE
@@ -53,6 +56,7 @@ class FloatingOverlayController(private val context: Context) {
             setPadding((12 * dp).toInt(), (6 * dp).toInt(), (12 * dp).toInt(), (6 * dp).toInt())
             background = bg
             elevation = 6 * dp
+            setOnClickListener { showRestOptions() }
         }
 
         val params = WindowManager.LayoutParams(
@@ -65,16 +69,19 @@ class FloatingOverlayController(private val context: Context) {
         ).apply {
             gravity = Gravity.TOP or Gravity.END
             x = (12 * dp).toInt()
-            y = (110 * dp).toInt()
+            y = (60 * dp).toInt()
         }
 
         var startX = 0
         var startY = 0
         var touchX = 0f
         var touchY = 0f
-        textView.setOnTouchListener { _: View, event: MotionEvent ->
-            when (event.action) {
+        var dragging = false
+        val slop = ViewConfiguration.get(context).scaledTouchSlop
+        textView.setOnTouchListener { view: View, event: MotionEvent ->
+            when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    dragging = false
                     startX = params.x
                     startY = params.y
                     touchX = event.rawX
@@ -83,28 +90,52 @@ class FloatingOverlayController(private val context: Context) {
                 }
 
                 MotionEvent.ACTION_MOVE -> {
-                    params.x = (startX - (event.rawX - touchX)).toInt().coerceAtLeast(0)
-                    params.y = (startY + (event.rawY - touchY)).toInt().coerceAtLeast(0)
+                    val dx = event.rawX - touchX
+                    val dy = event.rawY - touchY
+                    if (!dragging && dx * dx + dy * dy <= slop * slop) return@setOnTouchListener true
+                    dragging = true
+                    val bounds = context.resources.displayMetrics
+                    params.x = (startX - dx).toInt().coerceIn(0, (bounds.widthPixels - view.width).coerceAtLeast(0))
+                    params.y = (startY + dy).toInt().coerceIn(0, (bounds.heightPixels - view.height).coerceAtLeast(0))
                     runCatching { windowManager.updateViewLayout(textView, params) }
                     true
                 }
 
-                else -> false
+                MotionEvent.ACTION_UP -> {
+                    if (!dragging) view.performClick()
+                    true
+                }
+                else -> true
             }
         }
 
         runCatching {
             windowManager.addView(textView, params)
             pillView = textView
-            layoutParams = params
             lastDegInt = Int.MIN_VALUE
             lastStatusText = null
             lastBgColor = COLOR_INIT
         }
     }
 
+    private fun showRestOptions() {
+        if (restDialog?.isShowing == true || !Settings.canDrawOverlays(context)) return
+        runCatching {
+            val dialog = RestModeDialog.create(context, overlay = true)
+            dialog.setOnDismissListener { if (restDialog === dialog) restDialog = null }
+            dialog.show()
+            restDialog = dialog
+        }.onFailure {
+            Toast.makeText(context, "请在应用首页设置躺卧模式", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun showRest(untilMs: Long) {
+        render(Int.MIN_VALUE, "🌙 躺卧模式 · 至 ${RestDuration.formatTime(untilMs)}", COLOR_REST)
+    }
+
     fun update(tiltDeg: Float, state: PostureState, vibrationStatus: VibrationStatus) {
-        val view = pillView ?: return
+        if (vibrationStatus == VibrationStatus.PAUSED_REST) return
         val degInt = tiltDeg.roundToInt()
 
         val statusText: String
@@ -116,13 +147,18 @@ class FloatingOverlayController(private val context: Context) {
             }
 
             vibrationStatus == VibrationStatus.WAITING_NEXT -> {
-                statusText = "45°提醒"
+                statusText = "倾斜提醒"
                 bgColor = COLOR_WAITING
             }
 
             vibrationStatus == VibrationStatus.ARMING -> {
                 statusText = "即将震动"
                 bgColor = COLOR_ARMING
+            }
+
+            state == PostureState.FACE_DOWN -> {
+                statusText = "朝下不震"
+                bgColor = COLOR_REST
             }
 
             state == PostureState.UPRIGHT -> {
@@ -141,10 +177,16 @@ class FloatingOverlayController(private val context: Context) {
             }
         }
 
+        render(degInt, statusText, bgColor)
+    }
+
+    private fun render(degInt: Int, statusText: String, bgColor: Int) {
+        val view = pillView ?: return
         if (degInt != lastDegInt || statusText != lastStatusText) {
             lastDegInt = degInt
             lastStatusText = statusText
-            view.text = "${degInt}° · $statusText"
+            view.text = if (degInt == Int.MIN_VALUE) statusText else "${degInt}° · $statusText"
+            view.contentDescription = "${view.text}，点按设置躺卧模式"
         }
 
         if (bgColor != lastBgColor) {
@@ -154,10 +196,11 @@ class FloatingOverlayController(private val context: Context) {
     }
 
     fun hide() {
+        restDialog?.dismiss()
+        restDialog = null
         val view = pillView ?: return
         runCatching { windowManager.removeView(view) }
         pillView = null
-        layoutParams = null
         backgroundDrawable = null
         lastDegInt = Int.MIN_VALUE
         lastStatusText = null
@@ -172,6 +215,7 @@ class FloatingOverlayController(private val context: Context) {
         private const val COLOR_ARMING = 0xD9D97706.toInt()
         private const val COLOR_UPRIGHT = 0xCC15803D.toInt()
         private const val COLOR_FLAT = 0xCC0369A1.toInt()
+        private const val COLOR_REST = 0xE6433872.toInt()
         private const val COLOR_NEUTRAL = 0xCC334155.toInt()
     }
 }

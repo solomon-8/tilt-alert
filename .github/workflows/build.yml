@@ -36,11 +36,20 @@ jobs:
           name: TiltAlert-release-apk
           path: app/build/outputs/apk/release/app-release.apk
 
-      - name: Attach APK to GitHub Release on tag push
+      - name: Attach only an upgrade-compatible APK on tag push
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
+          RELEASE_CERT_SHA256: 5745e32eebb162bb559b247c39dab86b3864957aaf5f037c06bafdfc1364e9b5
         run: |
-          cp app/build/outputs/apk/release/app-release.apk "TiltAlert-${TAG_NAME}.apk"
-          gh release upload "$TAG_NAME" "TiltAlert-${TAG_NAME}.apk" --clobber
+          set -euo pipefail
+          apk=app/build/outputs/apk/release/app-release.apk
+          signer="$ANDROID_HOME/build-tools/34.0.0/apksigner"
+          cert=$("$signer" verify --print-certs "$apk" | awk '/^Signer #1 certificate SHA-256 digest:/ {print $NF}')
+          if [[ "$cert" != "$RELEASE_CERT_SHA256" ]]; then
+            echo "::notice::Runner signature differs from the release certificate. Keeping the CI artifact only."
+            exit 0
+          fi
+          cp "$apk" "TiltAlert-${TAG_NAME}.apk"
+          gh release upload "$TAG_NAME" "TiltAlert-${TAG_NAME}.apk"

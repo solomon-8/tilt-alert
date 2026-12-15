@@ -38,6 +38,7 @@ import kotlin.math.roundToLong
 class MainActivity : AppCompatActivity() {
 
     private lateinit var statusCard: MaterialCardView
+    private lateinit var tvAngleLabel: TextView
     private lateinit var tvAngleValue: TextView
     private lateinit var tvFullAngle: TextView
     private lateinit var tvPostureTitle: TextView
@@ -48,6 +49,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvSensorInfo: TextView
     private lateinit var btnToggleMonitor: MaterialButton
     private lateinit var btnTestVibrate: MaterialButton
+    private lateinit var btnRestMode: MaterialButton
+    private lateinit var tvRestStatus: TextView
 
     private lateinit var switchBedtimeEnabled: MaterialSwitch
     private lateinit var btnBedtimeStart: MaterialButton
@@ -91,6 +94,7 @@ class MainActivity : AppCompatActivity() {
     private var lastSensorSecond: Long = -1L
     private var lastSensorSource: String? = null
     private var lastMonitoringFlag: Boolean? = null
+    private var lastRestUntilMs: Long = -1L
 
     private val timeFormat = SimpleDateFormat("HH:mm:ss", Locale.US)
 
@@ -132,6 +136,14 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
         }
 
+        btnRestMode.setOnClickListener {
+            if (TiltMonitorRepository.config.value.restUntilMs > 0L) {
+                TiltMonitorRepository.setRestUntil(this, 0L)
+            } else {
+                RestModeDialog.create(this, overlay = false).show()
+            }
+        }
+
         btnPreviewBedtime.setOnClickListener {
             showBedtimePreview()
         }
@@ -166,6 +178,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        val until = TiltMonitorRepository.config.value.restUntilMs
+        if (until > 0L && until <= System.currentTimeMillis()) {
+            TiltMonitorRepository.setRestUntil(this, 0L)
+        }
         TiltMonitorRepository.requestUnlockRecheck()
         refreshBatteryOptimizationStatus()
 
@@ -201,6 +217,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun bindViews() {
         statusCard = findViewById(R.id.statusCard)
+        tvAngleLabel = findViewById(R.id.tvAngleLabel)
         tvAngleValue = findViewById(R.id.tvAngleValue)
         tvFullAngle = findViewById(R.id.tvFullAngle)
         tvPostureTitle = findViewById(R.id.tvPostureTitle)
@@ -211,6 +228,8 @@ class MainActivity : AppCompatActivity() {
         tvSensorInfo = findViewById(R.id.tvSensorInfo)
         btnToggleMonitor = findViewById(R.id.btnToggleMonitor)
         btnTestVibrate = findViewById(R.id.btnTestVibrate)
+        btnRestMode = findViewById(R.id.btnRestMode)
+        tvRestStatus = findViewById(R.id.tvRestStatus)
 
         switchBedtimeEnabled = findViewById(R.id.switchBedtimeEnabled)
         btnBedtimeStart = findViewById(R.id.btnBedtimeStart)
@@ -495,7 +514,8 @@ class MainActivity : AppCompatActivity() {
         tvDurationValue.text = "${durationMs} 毫秒"
 
         tvRuleSummary.text = buildString {
-            append("• 倾斜触发区（${minDeg}° ~ ${maxDeg}°）：持续 1 秒后每 ${intervalSec} 秒震动 ${durationMs}ms\n")
+            append("• 屏幕朝上且倾斜 ${minDeg}° ~ ${maxDeg}° 时，持续 1 秒后每 ${intervalSec} 秒震动 ${durationMs}ms\n")
+            append("• 屏幕朝下或开启躺卧模式时，仅暂停倾斜震动\n")
             append("• 竖直 / 接近 90°（≥ ${config.uprightMinAngle.toInt()}°）：显示“不要震动”并立即停止震动\n")
             append("• 完全躺平（0° 平放或 180° 反扣，倾斜 ≤ ${config.flatMaxAngle.toInt()}°）：显示“不要震动”\n")
             append("• 亮屏保护：$lockRule")
@@ -524,6 +544,22 @@ class MainActivity : AppCompatActivity() {
         isCurrentlyMonitoring = state.isMonitoring
         renderConfigLabelsIfChanged(state.config, state.skippedBedtimeNightKey)
 
+        val until = state.config.restUntilMs
+        val resting = until > 0L && state.isMonitoring
+        if (lastRestUntilMs != until || lastMonitoringFlag != state.isMonitoring) {
+            lastRestUntilMs = until
+            btnRestMode.isEnabled = state.isMonitoring
+            btnRestMode.setText(if (resting) R.string.rest_finish else R.string.rest_choose)
+            tvRestStatus.text = when {
+                !state.isMonitoring -> getString(R.string.rest_no_monitor)
+                resting -> getString(R.string.rest_until, RestDuration.formatDeadline(until))
+                else -> getString(R.string.rest_description)
+            }
+            tvAngleLabel.setText(if (resting) R.string.rest_title else R.string.angle_label)
+            lastAngleTenths = Int.MIN_VALUE
+            lastSensorSource = null
+            tvAngleValue.text = "--°"
+        }
         if (lastMonitoringFlag != state.isMonitoring) {
             lastMonitoringFlag = state.isMonitoring
             btnToggleMonitor.text = getString(
@@ -548,6 +584,18 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        if (resting) {
+            tvAngleValue.text = RestDuration.formatTime(until)
+            updatePostureText("到时自动恢复倾斜监测")
+            tvFullAngle.text = if (state.config.bedtimeEnabled) "睡前提醒按原设置执行" else "睡前提醒未开启"
+            tvSensorInfo.text = getString(R.string.rest_sensor_info, state.vibratorInfo)
+            updateCardColor(R.color.card_rest)
+            renderVibrationIndicator(
+                if (state.isPausedByScreenLock) VibrationStatus.PAUSED_LOCKED else VibrationStatus.PAUSED_REST, null
+            )
+            return
+        }
+
         val angleTenths = (state.tiltFromHorizontalDeg * 10f).roundToInt()
         if (angleTenths != lastAngleTenths) {
             lastAngleTenths = angleTenths
@@ -557,7 +605,7 @@ class MainActivity : AppCompatActivity() {
         val facingText = if (state.isFaceDown) "屏幕朝下" else "屏幕朝上"
         tvFullAngle.text = String.format(
             Locale.US,
-            "全角度：%.1f°（%s） · 总震动 %d 次（后台 %d 次）",
+            "全角度 %.1f° · %s\n累计震动 %d 次（后台 %d 次）",
             state.fullAngleDeg,
             facingText,
             state.vibrationCount,
@@ -581,6 +629,7 @@ class MainActivity : AppCompatActivity() {
 
         val cardColorRes = when {
             state.isPausedByScreenLock -> R.color.card_neutral
+            state.postureState == PostureState.FACE_DOWN -> R.color.card_rest
             state.postureState == PostureState.TILT_45_ALERT -> R.color.card_alert
             state.postureState == PostureState.UPRIGHT -> R.color.card_upright
             state.postureState == PostureState.FLAT -> R.color.card_flat
@@ -621,6 +670,7 @@ class MainActivity : AppCompatActivity() {
             VibrationStatus.WAITING_NEXT -> "震动状态：震动提醒中（${countdownTenths / 10}.${countdownTenths % 10}s 后下次震动）"
             VibrationStatus.ARMING -> "震动状态：已进入触发区（${countdownTenths / 10}.${countdownTenths % 10}s 后开始震动）"
             VibrationStatus.PAUSED_LOCKED -> "震动状态：已息屏/锁屏（暂停震动）"
+            VibrationStatus.PAUSED_REST -> "倾斜震动已暂停"
             VibrationStatus.OFF -> "震动状态：未震动（不要震动）"
         }
         tvVibrationStatus.text = text
@@ -630,6 +680,7 @@ class MainActivity : AppCompatActivity() {
                 VibrationStatus.VIBRATING -> R.color.vib_status_active_bg to R.color.vib_status_active_dot
                 VibrationStatus.WAITING_NEXT -> R.color.vib_status_waiting_bg to R.color.vib_status_waiting_dot
                 VibrationStatus.ARMING -> R.color.vib_status_arming_bg to R.color.vib_status_arming_dot
+                VibrationStatus.PAUSED_REST,
                 VibrationStatus.PAUSED_LOCKED,
                 VibrationStatus.OFF -> R.color.vib_status_off_bg to R.color.vib_status_off_dot
             }

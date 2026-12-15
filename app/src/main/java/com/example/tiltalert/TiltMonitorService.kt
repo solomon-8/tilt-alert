@@ -81,6 +81,7 @@ object TiltMonitorRepository {
     private const val KEY_ONLY_SCREEN_UNLOCKED = "only_when_screen_unlocked"
     private const val KEY_BG_NOTIF_VIBRATE = "use_bg_notif_vibrate"
     private const val KEY_FLOATING_OVERLAY = "enable_floating_overlay"
+    private const val KEY_REST_UNTIL = "rest_until_ms"
 
     private const val KEY_BEDTIME_ENABLED = "bedtime_enabled"
     private const val KEY_BEDTIME_START_MIN = "bedtime_start_minute"
@@ -134,6 +135,7 @@ object TiltMonitorRepository {
                 KEY_FLOATING_OVERLAY,
                 defaults.enableFloatingOverlay
             ) && Settings.canDrawOverlays(context.applicationContext),
+            restUntilMs = prefs.getLong(KEY_REST_UNTIL, 0L).takeIf { it > System.currentTimeMillis() } ?: 0L,
             bedtimeEnabled = prefs.getBoolean(KEY_BEDTIME_ENABLED, defaults.bedtimeEnabled),
             bedtimeStartMinute = prefs.getInt(KEY_BEDTIME_START_MIN, defaults.bedtimeStartMinute).coerceIn(0, 1439),
             bedtimeEndMinute = prefs.getInt(KEY_BEDTIME_END_MIN, defaults.bedtimeEndMinute).coerceIn(0, 1439),
@@ -185,12 +187,18 @@ object TiltMonitorRepository {
             .putBoolean(KEY_ONLY_SCREEN_UNLOCKED, updated.onlyWhenScreenUnlocked)
             .putBoolean(KEY_BG_NOTIF_VIBRATE, updated.useBackgroundNotificationVibration)
             .putBoolean(KEY_FLOATING_OVERLAY, updated.enableFloatingOverlay)
+            .putLong(KEY_REST_UNTIL, updated.restUntilMs)
             .putBoolean(KEY_BEDTIME_ENABLED, updated.bedtimeEnabled)
             .putInt(KEY_BEDTIME_START_MIN, updated.bedtimeStartMinute)
             .putInt(KEY_BEDTIME_END_MIN, updated.bedtimeEndMinute)
             .putInt(KEY_BEDTIME_SNOOZE_MIN, updated.bedtimeSnoozeMinutes)
             .putBoolean(KEY_BEDTIME_VIBRATE, updated.bedtimeVibrateEnabled)
             .apply()
+    }
+
+    fun setRestUntil(context: Context, untilMs: Long) {
+        val deadline = if (untilMs > System.currentTimeMillis()) untilMs else 0L
+        updateConfig(context) { it.copy(restUntilMs = deadline) }
     }
 
     fun setSkippedBedtimeNight(context: Context, nightKey: Long) {
@@ -207,9 +215,10 @@ object TiltMonitorRepository {
         val keepBedtimeEnabled = _config.value.bedtimeEnabled
         val keepStart = _config.value.bedtimeStartMinute
         val keepEnd = _config.value.bedtimeEndMinute
-        updateConfig(context, persist = true) {
+        updateConfig(context, persist = true) { previous ->
             TiltConfig(
                 enableFloatingOverlay = keepOverlay,
+                restUntilMs = previous.restUntilMs,
                 bedtimeEnabled = keepBedtimeEnabled,
                 bedtimeStartMinute = keepStart,
                 bedtimeEndMinute = keepEnd
@@ -276,6 +285,11 @@ class TiltMonitorService : Service(), SensorEventListener {
     private var isPausedByLock: Boolean = false
     private var vibrationJob: Job? = null
     private var bedtimeJob: Job? = null
+    private var restEndJob: Job? = null
+    private var scheduledRestEndMs = 0L
+    private var tiltPulseActive = false
+    @Volatile
+    private var sensorGeneration = 0L
     private var unlockWatchJob: Job? = null
     private var lastNotifiedState: PostureState? = null
     private var lastNotifiedPaused: Boolean = false
@@ -308,6 +322,12 @@ class TiltMonitorService : Service(), SensorEventListener {
                     stopUnlockWatchdog()
                     isScreenUnlockedCached = true
                     evaluateScreenLockPolicy()
+                }
+
+                Intent.ACTION_TIME_CHANGED, Intent.ACTION_TIMEZONE_CHANGED -> {
+                    cancelRestTimer()
+                    recheckScreenUnlockState(startWatchdogIfStillLocked = true)
+                    refreshNotification(force = true)
                 }
             }
         }
@@ -371,19 +391,18 @@ class TiltMonitorService : Service(), SensorEventListener {
         // 实时监听参数变更
         serviceScope.launch {
             TiltMonitorRepository.config.collect { newConfig ->
+                val lockPolicyChanged = newConfig.onlyWhenScreenUnlocked != currentConfig.onlyWhenScreenUnlocked
                 val bedtimeChanged = newConfig.bedtimeEnabled != currentConfig.bedtimeEnabled ||
                     newConfig.bedtimeStartMinute != currentConfig.bedtimeStartMinute ||
                     newConfig.bedtimeEndMinute != currentConfig.bedtimeEndMinute ||
                     newConfig.bedtimeSnoozeMinutes != currentConfig.bedtimeSnoozeMinutes
                 currentConfig = newConfig
-                detector.updateConfig(newConfig)
+                sensorHandler.post { detector.updateConfig(newConfig) }
                 countdownWakeSignal.trySend(Unit)
                 if (bedtimeChanged) {
                     bedtimeSnoozeUntilElapsedMs = 0L
-                    syncBedtimeScheduler()
                 }
-                evaluateScreenLockPolicy()
-                syncOverlayVisibility()
+                evaluateScreenLockPolicy(syncBedtime = bedtimeChanged || lockPolicyChanged)
                 refreshNotification(force = true)
             }
         }
@@ -398,7 +417,7 @@ class TiltMonitorService : Service(), SensorEventListener {
                 if (isSensorRegistered && registeredForegroundMode != inForeground) {
                     reregisterSensorForMode(inForeground)
                 }
-                if (inForeground && activeSensor != null && !isPausedByLock) {
+                if (inForeground && isSensorRegistered) {
                     pushLatestSnapshotToUi()
                 }
             }
@@ -408,7 +427,7 @@ class TiltMonitorService : Service(), SensorEventListener {
             TiltMonitorRepository.unlockRecheckEvents.collect {
                 if (activeSensor != null) {
                     recheckScreenUnlockState(startWatchdogIfStillLocked = true)
-                    if (!isPausedByLock) {
+                    if (isSensorRegistered) {
                         pushLatestSnapshotToUi()
                     }
                 }
@@ -453,11 +472,13 @@ class TiltMonitorService : Service(), SensorEventListener {
 
     override fun onDestroy() {
         stopUnlockWatchdog()
+        cancelRestTimer()
         runCatching { displayManager.unregisterDisplayListener(displayListener) }
         unregisterScreenStateReceiverSafely()
         unregisterSensorListener()
         stopVibrationLoop(VibrationStatus.OFF)
         stopBedtimeScheduler()
+        vibrator.cancel()
         overlayController.hide()
         overlayVisibleFlag = false
         notificationManager.cancel(PULSE_NOTIFICATION_ID)
@@ -485,6 +506,8 @@ class TiltMonitorService : Service(), SensorEventListener {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_USER_PRESENT)
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
         }
         // 使用 RECEIVER_EXPORTED 确保各类 Android 13/14+ 定制 ROM 均能可靠投递系统解锁广播 ACTION_USER_PRESENT
         ContextCompat.registerReceiver(
@@ -495,10 +518,11 @@ class TiltMonitorService : Service(), SensorEventListener {
         )
     }
 
-    private fun recheckScreenUnlockState(startWatchdogIfStillLocked: Boolean) {
+    private fun recheckScreenUnlockState(startWatchdogIfStillLocked: Boolean, syncBedtime: Boolean = true) {
         val liveUnlocked = isScreenActiveAndUnlockedLive()
+        val screenChanged = isScreenUnlockedCached != liveUnlocked
         isScreenUnlockedCached = liveUnlocked
-        evaluateScreenLockPolicy()
+        evaluateScreenLockPolicy(syncBedtime = syncBedtime || screenChanged)
 
         if (liveUnlocked) {
             stopUnlockWatchdog()
@@ -581,54 +605,73 @@ class TiltMonitorService : Service(), SensorEventListener {
         if (!isScreenUnlockedCached && powerManager.isInteractive) {
             startUnlockWatchdog()
         }
-        syncOverlayVisibility()
     }
 
-    private fun evaluateScreenLockPolicy() {
+    private fun evaluateScreenLockPolicy(syncBedtime: Boolean = true) {
         val sensor = activeSensor ?: return
-        val shouldPause = currentConfig.onlyWhenScreenUnlocked && !isScreenUnlockedCached
-
-        if (shouldPause) {
-            isPausedByLock = true
+        val now = System.currentTimeMillis()
+        val restUntil = currentConfig.restUntilMs
+        val pauseReason = currentConfig.tiltPauseReason(isScreenUnlockedCached, now)
+        val wasLocked = isPausedByLock
+        isPausedByLock = pauseReason == VibrationStatus.PAUSED_LOCKED
+        if (restUntil > 0L && restUntil <= now) {
+            TiltMonitorRepository.setRestUntil(this, 0L)
+        }
+        if (pauseReason != null) {
             unregisterSensorListener()
-            stopVibrationLoop(VibrationStatus.PAUSED_LOCKED)
-            stopBedtimeScheduler()
-            overlayController.hide()
-            overlayVisibleFlag = false
+            stopVibrationLoop(pauseReason)
             TiltMonitorRepository.update {
                 it.copy(
-                    isPausedByScreenLock = true,
-                    vibrationStatus = VibrationStatus.PAUSED_LOCKED,
-                    isVibratingNow = false,
-                    nextVibrationCountdownMs = null
+                    isPausedByScreenLock = isPausedByLock,
+                    postureState = PostureState.NEUTRAL
                 )
             }
-            refreshNotification(force = false)
-        } else {
-            val wasPaused = isPausedByLock
-            isPausedByLock = false
-            if (!isSensorRegistered) {
-                registerSensorOnBackgroundThread(sensor, TiltMonitorRepository.isAppInForeground, resetFilter = true)
+        } else if (!isSensorRegistered) {
+            // 恢复时等待新的重力样本，再从头计时，不能沿用暂停前的 45° 或倒计时。
+            latestState = PostureState.NEUTRAL
+            lastNotifiedState = null
+            latestSensorWallTimeMs = 0L
+            TiltMonitorRepository.update {
+                it.copy(
+                    isPausedByScreenLock = false,
+                    postureState = PostureState.NEUTRAL,
+                    vibrationStatus = VibrationStatus.OFF,
+                    lastSensorUpdateMs = 0L
+                )
             }
-            if (wasPaused) {
-                TiltMonitorRepository.update {
-                    it.copy(
-                        isPausedByScreenLock = false,
-                        vibrationStatus = VibrationStatus.OFF
-                    )
-                }
-            }
-            syncOverlayVisibility()
-            syncBedtimeScheduler()
-            refreshNotification(force = false)
+            registerSensorOnBackgroundThread(sensor, TiltMonitorRepository.isAppInForeground, resetFilter = true)
         }
+
+        if (pauseReason == VibrationStatus.PAUSED_REST) scheduleRestEnd(restUntil) else cancelRestTimer()
+        syncOverlayVisibility()
+        if (isPausedByLock && !wasLocked) vibrator.cancel()
+        if (syncBedtime || wasLocked != isPausedByLock) syncBedtimeScheduler()
+        refreshNotification(force = false)
+    }
+
+    private fun scheduleRestEnd(untilMs: Long) {
+        if (scheduledRestEndMs == untilMs && restEndJob?.isActive == true) return
+        cancelRestTimer()
+        scheduledRestEndMs = untilMs
+        restEndJob = serviceScope.launch {
+            delay((untilMs - System.currentTimeMillis()).coerceAtLeast(1L))
+            scheduledRestEndMs = 0L
+            // 定时器只在运行时等待，不唤醒设备。重新核对系统时钟和实际解锁状态。
+            recheckScreenUnlockState(startWatchdogIfStillLocked = true, syncBedtime = false)
+        }
+    }
+
+    private fun cancelRestTimer() {
+        restEndJob?.cancel()
+        restEndJob = null
+        scheduledRestEndMs = 0L
     }
 
     // ==================== 睡前超时提醒（零轮询单次休眠） ====================
 
     private fun syncBedtimeScheduler() {
         val cfg = currentConfig
-        if (!cfg.bedtimeEnabled || isPausedByLock || !isScreenUnlockedCached) {
+        if (!cfg.canScheduleBedtime(isScreenUnlockedCached)) {
             stopBedtimeScheduler()
             return
         }
@@ -641,7 +684,7 @@ class TiltMonitorService : Service(), SensorEventListener {
         bedtimeJob = serviceScope.launch {
             while (isActive) {
                 val configSnapshot = currentConfig
-                if (!configSnapshot.bedtimeEnabled || isPausedByLock || !isScreenUnlockedCached) {
+                if (!configSnapshot.canScheduleBedtime(isScreenUnlockedCached)) {
                     break
                 }
 
@@ -702,6 +745,8 @@ class TiltMonitorService : Service(), SensorEventListener {
         bedtimePromptActive = true
 
         if (cfg.bedtimeVibrateEnabled) {
+            // 睡前双脉冲已接管马达，翻面或进入躺卧模式不得打断它。
+            tiltPulseActive = false
             VibrationHelper.vibrateBedtimeGentle(vibrator)
         }
 
@@ -855,19 +900,22 @@ class TiltMonitorService : Service(), SensorEventListener {
         if (isSensorRegistered) {
             sensorManager.unregisterListener(this)
             isSensorRegistered = false
+            sensorGeneration++
         }
     }
 
     private fun syncOverlayVisibility() {
         val shouldShow = activeSensor != null &&
-            !isPausedByLock &&
+            isScreenUnlockedCached &&
             currentConfig.enableFloatingOverlay &&
             Settings.canDrawOverlays(this)
 
         if (shouldShow) {
             overlayController.showIfPermitted()
             overlayVisibleFlag = overlayController.isShowing
-            if (overlayVisibleFlag) {
+            if (overlayVisibleFlag && currentConfig.restUntilMs > 0L) {
+                overlayController.showRest(currentConfig.restUntilMs)
+            } else if (overlayVisibleFlag) {
                 overlayController.update(
                     latestTiltDeg,
                     latestState,
@@ -884,7 +932,8 @@ class TiltMonitorService : Service(), SensorEventListener {
      * 运行在独立后台传感器线程（TiltSensorThread）：零堆对象分配，不阻塞主线程。
      */
     override fun onSensorChanged(event: SensorEvent) {
-        if (currentConfig.onlyWhenScreenUnlocked && !isScreenUnlockedCached) {
+        val generation = sensorGeneration
+        if (currentConfig.restUntilMs > 0L || (currentConfig.onlyWhenScreenUnlocked && !isScreenUnlockedCached)) {
             return
         }
 
@@ -921,7 +970,7 @@ class TiltMonitorService : Service(), SensorEventListener {
         if (needOverlayPush) lastOverlayDegInt = roundedDeg
 
         mainHandler.post {
-            if (!isSensorRegistered) return@post
+            if (!isSensorRegistered || generation != sensorGeneration) return@post
             onProcessedSensorFrameOnMain(
                 tiltDeg = tiltDeg,
                 fullDeg = fullDeg,
@@ -1005,6 +1054,10 @@ class TiltMonitorService : Service(), SensorEventListener {
             }
 
             while (isActive) {
+                // 即使批量回调的主线程消息尚在排队，也按最新朝向决定是否发出本次震动。
+                if (!isSensorRegistered || currentConfig.restUntilMs > 0L || !latestState.shouldVibrate) {
+                    return@launch
+                }
                 if (currentConfig.onlyWhenScreenUnlocked) {
                     val liveUnlocked = isScreenActiveAndUnlockedLive()
                     isScreenUnlockedCached = liveUnlocked
@@ -1033,6 +1086,7 @@ class TiltMonitorService : Service(), SensorEventListener {
 
                 val visualPulseMs = maxOf(durationMs, 350L)
                 delay(visualPulseMs)
+                tiltPulseActive = false
 
                 runSmartCountdown(
                     targetDurationProvider = {
@@ -1097,7 +1151,7 @@ class TiltMonitorService : Service(), SensorEventListener {
     }
 
     private fun triggerReliableVibration(durationMs: Long, inBackground: Boolean) {
-        VibrationHelper.vibrateOnce(vibrator, durationMs)
+        tiltPulseActive = VibrationHelper.vibrateOnce(vibrator, durationMs)
 
         if (inBackground && currentConfig.useBackgroundNotificationVibration) {
             triggerSilentNotificationVibrationPulse()
@@ -1128,8 +1182,11 @@ class TiltMonitorService : Service(), SensorEventListener {
             TiltMonitorRepository.uiState.value.vibrationStatus != targetStatus
         vibrationJob?.cancel()
         vibrationJob = null
-        vibrator.cancel()
-        notificationManager.cancel(PULSE_NOTIFICATION_ID)
+        if (tiltPulseActive) {
+            vibrator.cancel()
+            tiltPulseActive = false
+        }
+        if (wasActive) notificationManager.cancel(PULSE_NOTIFICATION_ID)
 
         if (wasActive) {
             TiltMonitorRepository.update {
@@ -1168,6 +1225,7 @@ class TiltMonitorService : Service(), SensorEventListener {
     }
 
     private fun stopMonitoringAndSelf() {
+        cancelRestTimer()
         stopVibrationLoop(VibrationStatus.OFF)
         stopBedtimeScheduler()
         unregisterSensorListener()
@@ -1239,7 +1297,10 @@ class TiltMonitorService : Service(), SensorEventListener {
         val content: String
         if (paused) {
             title = "倾斜监测已暂停 · 息屏/锁屏不震动"
-            content = "解锁亮屏后将自动恢复监测"
+            content = if (cfg.restUntilMs > 0L) "解锁后自动检查躺卧模式是否到期" else "解锁亮屏后将自动恢复监测"
+        } else if (cfg.restUntilMs > 0L) {
+            title = "躺卧模式 · 倾斜提醒暂停至 ${RestDuration.formatTime(cfg.restUntilMs)}"
+            content = if (cfg.bedtimeEnabled) "睡前提醒仍按原设置执行 · 点按管理" else "睡前提醒未开启 · 点按管理"
         } else {
             val intervalSec = String.format(Locale.US, "%.1f", cfg.vibrationIntervalMs / 1000f)
             val hintText = if (state.shouldVibrate) "每 ${intervalSec} 秒震动一次" else "不要震动"
